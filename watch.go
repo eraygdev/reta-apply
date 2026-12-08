@@ -1,0 +1,961 @@
+package apply
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	maxWatchClipboardBytes = 512 * 1024
+	clipboardPollInterval  = 750 * time.Millisecond
+	watchPingTimeout       = 350 * time.Millisecond
+	maxAncestorDepth       = 24
+	hudMarginPx            = 16
+
+	hudSizeSmall  = "sm"
+	hudSizeMedium = "md"
+	hudSizeLarge  = "lg"
+
+	hudSmallWidth  = 360
+	hudSmallHeight = 195
+	hudMedWidth    = 460
+	hudMedHeight   = 240
+	hudLargeWidth  = 580
+	hudLargeHeight = 300
+
+	hudPrefsFileName       = "hud_prefs.json"
+	hudProfileDirName      = "hud-profile"
+	maxWatchLogBytes       = 512 * 1024
+	watchReadyTimeout      = 2 * time.Second
+	watchReadyPollInterval = 50 * time.Millisecond
+	watchStopTimeout       = 1500 * time.Millisecond
+	scoreGreenWeight       = 100
+	scoreYellowWeight      = 60
+	scoreRedPenalty        = 5
+	scoreFileExistsBonus   = 10
+	scoreNewFileBonus      = 30
+	minActionableScore     = -1 << 30
+	watchLogPerm           = 0o600
+	loopbackHostPrefix     = "127.0.0.1"
+)
+
+type hudWindowConfig struct {
+	URL    string
+	Width  int
+	Height int
+	HasPos bool
+	WinX   int
+	WinY   int
+}
+
+type hudPrefs struct {
+	Size string `json:"size"`
+}
+
+type watchStateFile struct {
+	PID   int    `json:"pid"`
+	Port  int    `json:"port"`
+	Token string `json:"token"`
+}
+
+type monitorRect struct {
+	X         int  `json:"x"`
+	Y         int  `json:"y"`
+	Width     int  `json:"width"`
+	Height    int  `json:"height"`
+	IsPrimary bool `json:"is_primary"`
+}
+
+type watchCoordinator struct {
+	mu            sync.Mutex
+	state         *serverState
+	port          int
+	lastEvalKey   string
+	lastNonMDHash string
+	lastLogKey    string
+}
+
+func (wc *watchCoordinator) logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), msg)
+}
+
+func (wc *watchCoordinator) logOnce(key, format string, args ...any) {
+	wc.mu.Lock()
+	if wc.lastLogKey == key {
+		wc.mu.Unlock()
+		return
+	}
+	wc.lastLogKey = key
+	wc.mu.Unlock()
+	wc.logf(format, args...)
+}
+
+func readWatchState(deps Deps) (watchStateFile, string, bool) {
+	statePath, err := deps.watchStateFile()
+	if err != nil {
+		return watchStateFile{}, "", false
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		return watchStateFile{}, statePath, false
+	}
+	var st watchStateFile
+	if err := json.Unmarshal(raw, &st); err != nil || st.Port <= 0 || st.Token == "" {
+		return watchStateFile{}, statePath, false
+	}
+	return st, statePath, true
+}
+
+func pingWatchState(st watchStateFile) bool {
+	client := &http.Client{Timeout: watchPingTimeout}
+	pingURL := fmt.Sprintf("http://127.0.0.1:%d/api/ping?token=%s", st.Port, st.Token)
+	resp, err := client.Get(pingURL)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// IsWatcherRunning checks active clipboard watcher.
+func IsWatcherRunning() bool {
+	return IsWatcherRunningWithDeps(Deps{})
+}
+
+// IsWatcherRunningWithDeps checks active clipboard watcher using deps.
+func IsWatcherRunningWithDeps(deps Deps) bool {
+	st, _, ok := readWatchState(deps)
+	if !ok {
+		return false
+	}
+	return pingWatchState(st)
+}
+
+// LooksLikeEditMarkdown filters non-code clipboard text.
+func LooksLikeEditMarkdown(text string) bool {
+	if len(text) == 0 || len(text) > maxWatchClipboardBytes {
+		return false
+	}
+	if strings.Contains(text, "```") || strings.Contains(text, "~~~") {
+		return true
+	}
+	if strings.Contains(text, "<<<<<<<") && strings.Contains(text, ">>>>>>>") {
+		return true
+	}
+	if strings.Contains(text, "--- ") && strings.Contains(text, "+++ ") && strings.Contains(text, "@@") {
+		return true
+	}
+	return false
+}
+
+// FindRetaRootFromDir walks upward for .retasign.
+func FindRetaRootFromDir(dir string) string {
+	return FindRetaRootFromDirWithDeps(dir, Deps{})
+}
+
+// FindRetaRootFromDirWithDeps walks upward for signed project root.
+func FindRetaRootFromDirWithDeps(dir string, deps Deps) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	cur := resolveAbs(trimmed)
+	for depth := 0; depth < maxAncestorDepth; depth++ {
+		if deps.isProjectSigned(cur) {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func hashClipboardText(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func hudDimensions(preset string) (width, height int) {
+	switch preset {
+	case hudSizeSmall:
+		return hudSmallWidth, hudSmallHeight
+	case hudSizeLarge:
+		return hudLargeWidth, hudLargeHeight
+	default:
+		return hudMedWidth, hudMedHeight
+	}
+}
+
+func hudDimensionMap() map[string]map[string]int {
+	return map[string]map[string]int{
+		hudSizeSmall:  {"width": hudSmallWidth, "height": hudSmallHeight},
+		hudSizeMedium: {"width": hudMedWidth, "height": hudMedHeight},
+		hudSizeLarge:  {"width": hudLargeWidth, "height": hudLargeHeight},
+	}
+}
+
+func loadHUDSizePref() string {
+	return loadHUDSizePrefWithDeps(Deps{})
+}
+
+func loadHUDSizePrefWithDeps(deps Deps) string {
+	cacheDir, err := deps.cacheDir()
+	if err != nil {
+		return hudSizeMedium
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, hudPrefsFileName))
+	if err != nil {
+		return hudSizeMedium
+	}
+	var prefs hudPrefs
+	if err := json.Unmarshal(raw, &prefs); err != nil {
+		return hudSizeMedium
+	}
+	switch prefs.Size {
+	case hudSizeSmall, hudSizeMedium, hudSizeLarge:
+		return prefs.Size
+	default:
+		return hudSizeMedium
+	}
+}
+
+func saveHUDSizePref(size string) error {
+	return saveHUDSizePrefWithDeps(size, Deps{})
+}
+
+func saveHUDSizePrefWithDeps(size string, deps Deps) error {
+	switch size {
+	case hudSizeSmall, hudSizeMedium, hudSizeLarge:
+	default:
+		return fmt.Errorf("invalid HUD size preset: %s", size)
+	}
+	cacheDir, err := deps.cacheDir()
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(hudPrefs{Size: size})
+	if err != nil {
+		return fmt.Errorf("encoding HUD preferences: %w", err)
+	}
+	return writePrivateFile(filepath.Join(cacheDir, hudPrefsFileName), encoded)
+}
+
+func selectMonitorRect(monitors []monitorRect, pref int) (monitorRect, bool) {
+	if len(monitors) == 0 {
+		return monitorRect{}, false
+	}
+	ordered := make([]monitorRect, len(monitors))
+	copy(ordered, monitors)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].X != ordered[j].X {
+			return ordered[i].X < ordered[j].X
+		}
+		return ordered[i].Y < ordered[j].Y
+	})
+	primaryIdx := 0
+	for i, m := range ordered {
+		if m.IsPrimary {
+			primaryIdx = i
+			break
+		}
+	}
+	targetIdx := primaryIdx + pref
+	if targetIdx < 0 || targetIdx >= len(ordered) {
+		targetIdx = primaryIdx
+	}
+	return ordered[targetIdx], true
+}
+
+func computeHUDPosition(mon monitorRect, width, height int) (x, y int) {
+	x = mon.X + mon.Width - width - hudMarginPx
+	y = mon.Y + hudMarginPx
+	if x < mon.X {
+		x = mon.X
+	}
+	if y < mon.Y {
+		y = mon.Y
+	}
+	return x, y
+}
+
+func findOpenRetaProjects(deps Deps) []string {
+	dirs := findOpenTerminalDirs(deps.terminalsDir())
+	seen := make(map[string]bool)
+	var projects []string
+	for _, d := range dirs {
+		root := FindRetaRootFromDirWithDeps(d, deps)
+		if root == "" || seen[root] {
+			continue
+		}
+		seen[root] = true
+		projects = append(projects, root)
+	}
+	sort.Strings(projects)
+	return projects
+}
+
+func scoreWorkspaceAnalysis(analysis AnalyzeResult) int {
+	score := analysis.Summary.Green*scoreGreenWeight +
+		analysis.Summary.Yellow*scoreYellowWeight -
+		analysis.Summary.Red*scoreRedPenalty
+	for _, op := range analysis.Operations {
+		if op.FileExists {
+			score += scoreFileExistsBonus
+		}
+		if op.Method == MethodNewFile && op.FilePath != "" {
+			score += scoreNewFileBonus
+		}
+	}
+	return score
+}
+
+func hasActionableMatch(analysis AnalyzeResult) bool {
+	if analysis.Summary.Green > 0 || analysis.Summary.Yellow > 0 || analysis.Summary.Blue > 0 {
+		return true
+	}
+	for _, op := range analysis.Operations {
+		if (op.Kind == OpWriteFile || op.Kind == OpDeleteFile) && strings.TrimSpace(op.FilePath) != "" && !op.Blocked {
+			return true
+		}
+		if op.FileExists && !op.Blocked && op.CanApply && op.Score > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func selectBestProject(projects []string, rawOps []ParsedOp) (string, AnalyzeResult, bool) {
+	return selectBestProjectWithDeps(projects, rawOps, Deps{})
+}
+
+func selectBestProjectWithDeps(projects []string, rawOps []ParsedOp, deps Deps) (string, AnalyzeResult, bool) {
+	var bestRoot string
+	var bestAnalysis AnalyzeResult
+	bestScore := minActionableScore
+	hasBest := false
+
+	for _, root := range projects {
+		analysis, err := AnalyzeWorkspaceWithDeps(root, rawOps, ScopeGlobal, deps)
+		if err != nil {
+			continue
+		}
+		if !hasActionableMatch(analysis) {
+			continue
+		}
+		score := scoreWorkspaceAnalysis(analysis)
+		if !hasBest || score > bestScore {
+			bestRoot = root
+			bestAnalysis = analysis
+			bestScore = score
+			hasBest = true
+		}
+	}
+	return bestRoot, bestAnalysis, hasBest
+}
+
+func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
+	deps := wc.state.Deps
+	if !deps.runtimeConfig().HUDEnabled {
+		return
+	}
+	text, err := deps.readClipboard()
+	if err != nil {
+		wc.logOnce("clip_err:"+err.Error(), "clipboard read failed: %v", err)
+		return
+	}
+	if !LooksLikeEditMarkdown(text) {
+		hash := hashClipboardText(text)
+		wc.mu.Lock()
+		hasChanged := hash != wc.lastNonMDHash
+		wc.lastNonMDHash = hash
+		wc.lastEvalKey = ""
+		wc.mu.Unlock()
+		if hasChanged {
+			wc.state.Lock()
+			wc.state.DismissedHash = ""
+			wc.state.Unlock()
+		}
+		return
+	}
+
+	hash := hashClipboardText(text)
+	projects := findOpenRetaProjects(deps)
+	evalKey := hash + "|" + strings.Join(projects, "\n")
+
+	wc.mu.Lock()
+	if evalKey == wc.lastEvalKey && !isCopyEvent {
+		wc.mu.Unlock()
+		return
+	}
+	wc.lastEvalKey = evalKey
+	wc.lastNonMDHash = ""
+	wc.lastLogKey = ""
+	wc.mu.Unlock()
+
+	if len(projects) == 0 {
+		wc.logOnce("no_proj:"+hash, "copied markdown ignored: no open .retasign project")
+		return
+	}
+
+	rawOps := ParseMarkdown(text)
+	if len(rawOps) == 0 {
+		wc.logOnce("no_ops:"+hash, "copied markdown ignored: no edit blocks parsed")
+		return
+	}
+
+	bestRoot, _, ok := selectBestProjectWithDeps(projects, rawOps, deps)
+	if !ok {
+		wc.logOnce("no_match:"+hash, "copied markdown ignored: no actionable match in %v", projects)
+		return
+	}
+
+	wc.state.Lock()
+	if !isCopyEvent && wc.state.DismissedHash == hash {
+		wc.state.Unlock()
+		return
+	}
+	isSameActiveHUD := isCopyEvent &&
+		wc.state.DismissedHash == "" &&
+		!wc.state.LastHUDActive.IsZero() &&
+		time.Since(wc.state.LastHUDActive) < hudActiveGrace &&
+		hashClipboardText(wc.state.Markdown) == hash
+	if isSameActiveHUD {
+		wc.state.Root = bestRoot
+		wc.state.RawOps = rawOps
+		wc.state.OpenProjects = projects
+		wc.state.HUDTimerGen++
+		wc.state.LastHUDActive = time.Now()
+		wc.state.Unlock()
+		wc.logf("resetting HUD countdown for %s (%d op(s))", bestRoot, len(rawOps))
+		return
+	}
+	wc.state.Root = bestRoot
+	wc.state.Markdown = text
+	wc.state.RawOps = rawOps
+	wc.state.OpenProjects = projects
+	wc.state.DismissedHash = ""
+	wc.state.HUDGeneration++
+	wc.state.HUDTimerGen++
+	wc.state.LastHUDActive = time.Now()
+	sizePreset := wc.state.HUDSizePreset
+	wc.state.Unlock()
+
+	// Clear closed HUD undo history.
+	if clearErr := ClearScopeHistoryWithDeps(ScopeHUD, deps); clearErr != nil {
+		wc.logf("failed to clear HUD undo cache: %v", clearErr)
+	}
+	hudURL := fmt.Sprintf("http://%s:%d/hud?token=%s", loopbackHostPrefix, wc.port, wc.state.Token)
+	wc.logf("launching HUD for %s (%d op(s))", bestRoot, len(rawOps))
+	launchHUDWindow(hudURL, sizePreset, deps)
+}
+
+func disableChromiumProfileTranslate(profileDir string) {
+	prefsPath := filepath.Join(profileDir, "Default", "Preferences")
+	prefs := make(map[string]any)
+	if rawBytes, err := os.ReadFile(prefsPath); err == nil {
+		if unmarshalErr := json.Unmarshal(rawBytes, &prefs); unmarshalErr != nil {
+			prefs = make(map[string]any)
+		}
+	}
+	prefs["translate"] = map[string]any{"enabled": false}
+	prefs["translate_blocked_languages"] = []string{"en", "tr"}
+	encoded, err := json.Marshal(prefs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: encoding Chromium preferences: %v\n", err)
+		return
+	}
+	if writeErr := writePrivateFile(prefsPath, encoded); writeErr != nil {
+		fmt.Fprintf(os.Stderr, "Warning: writing %s: %v\n", prefsPath, writeErr)
+	}
+}
+
+func launchChromiumHUD(cfg hudWindowConfig, deps Deps) bool {
+	browserBin := findChromiumBrowser()
+	if browserBin == "" {
+		return false
+	}
+	args := []string{
+		"--app=" + cfg.URL,
+		fmt.Sprintf("--window-size=%d,%d", cfg.Width, cfg.Height),
+		"--lang=en",
+		"--disable-features=Translate,TranslateUI,LanguageDetection",
+	}
+	if cfg.HasPos {
+		args = append(args, fmt.Sprintf("--window-position=%d,%d", cfg.WinX, cfg.WinY))
+	}
+	// Isolated profile enforces Chromium bounds.
+	if cacheDir, err := deps.cacheDir(); err == nil {
+		profileDir := filepath.Join(cacheDir, hudProfileDirName)
+		if mkErr := os.MkdirAll(profileDir, defaultDirPerm); mkErr == nil {
+			disableChromiumProfileTranslate(profileDir)
+			args = append(args,
+				"--user-data-dir="+profileDir,
+				"--no-first-run",
+				"--no-default-browser-check",
+			)
+		}
+	}
+	cmd := exec.Command(browserBin, args...)
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return true
+}
+
+func launchFirefoxHUD(hudURL string) bool {
+	firefoxBin := findFirefoxBrowser()
+	if firefoxBin == "" {
+		return false
+	}
+	cmd := exec.Command(firefoxBin, "--new-window", hudURL)
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return true
+}
+
+func launchHUDWindow(hudURL, sizePreset string, deps Deps) {
+	width, height := hudDimensions(sizePreset)
+	rtCfg := deps.runtimeConfig()
+	monitors, canPosition := detectMonitorWorkAreas()
+	cfg := hudWindowConfig{URL: hudURL, Width: width, Height: height}
+	if canPosition {
+		if targetMon, ok := selectMonitorRect(monitors, rtCfg.HUDMonitor); ok {
+			cfg.WinX, cfg.WinY = computeHUDPosition(targetMon, width, height)
+			cfg.HasPos = true
+		}
+	}
+
+	switch rtCfg.HUDBrowser {
+	case HUDBrowserDefault:
+		openBrowser(hudURL)
+		return
+	case HUDBrowserChrome:
+		if launchChromiumHUD(cfg, deps) {
+			return
+		}
+	case HUDBrowserSafari:
+		if launchSafariHUD(cfg) {
+			return
+		}
+	case HUDBrowserFirefox:
+		if launchFirefoxHUD(hudURL) {
+			return
+		}
+	default:
+		if launchChromiumHUD(cfg, deps) {
+			return
+		}
+		if launchSafariHUD(cfg) {
+			return
+		}
+		if launchFirefoxHUD(hudURL) {
+			return
+		}
+	}
+	openBrowser(hudURL)
+}
+
+func findChromiumBrowser() string {
+	var candidates []string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = []string{
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+			"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+			"/Applications/Chromium.app/Contents/MacOS/Chromium",
+			"google-chrome",
+			"chromium",
+		}
+	case "windows":
+		pf := os.Getenv("ProgramFiles")
+		pf86 := os.Getenv("ProgramFiles(x86)")
+		localApp := os.Getenv("LOCALAPPDATA")
+		candidates = []string{
+			"chrome.exe",
+			"msedge.exe",
+			"brave.exe",
+			filepath.Join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(localApp, "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(localApp, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+		}
+	default:
+		home, _ := homeDir()
+		localFlatpak := ""
+		if home != "" {
+			localFlatpak = filepath.Join(home, ".local", "share", "flatpak", "exports", "bin")
+		}
+		candidates = []string{
+			"google-chrome",
+			"google-chrome-stable",
+			"chromium",
+			"chromium-browser",
+			"microsoft-edge",
+			"brave-browser",
+			"vivaldi",
+			"vivaldi-stable",
+			"opera",
+			"/var/lib/flatpak/exports/bin/com.google.Chrome",
+			"/var/lib/flatpak/exports/bin/org.chromium.Chromium",
+			"/var/lib/flatpak/exports/bin/com.brave.Browser",
+			"/var/lib/flatpak/exports/bin/com.microsoft.Edge",
+			"/snap/bin/chromium",
+			"/snap/bin/brave",
+		}
+		if localFlatpak != "" {
+			candidates = append(candidates,
+				filepath.Join(localFlatpak, "com.google.Chrome"),
+				filepath.Join(localFlatpak, "org.chromium.Chromium"),
+				filepath.Join(localFlatpak, "com.brave.Browser"),
+				filepath.Join(localFlatpak, "com.microsoft.Edge"),
+			)
+		}
+	}
+	return firstExistingExecutable(candidates)
+}
+
+func findFirefoxBrowser() string {
+	var candidates []string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = []string{
+			"/Applications/Firefox.app/Contents/MacOS/firefox",
+			"firefox",
+		}
+	case "windows":
+		pf := os.Getenv("ProgramFiles")
+		pf86 := os.Getenv("ProgramFiles(x86)")
+		localApp := os.Getenv("LOCALAPPDATA")
+		candidates = []string{
+			"firefox.exe",
+			filepath.Join(pf, "Mozilla Firefox", "firefox.exe"),
+			filepath.Join(pf86, "Mozilla Firefox", "firefox.exe"),
+			filepath.Join(localApp, "Mozilla Firefox", "firefox.exe"),
+		}
+	default:
+		home, _ := homeDir()
+		localFlatpak := ""
+		if home != "" {
+			localFlatpak = filepath.Join(home, ".local", "share", "flatpak", "exports", "bin")
+		}
+		candidates = []string{
+			"firefox",
+			"firefox-esr",
+			"/var/lib/flatpak/exports/bin/org.mozilla.firefox",
+			"/snap/bin/firefox",
+		}
+		if localFlatpak != "" {
+			candidates = append(candidates, filepath.Join(localFlatpak, "org.mozilla.firefox"))
+		}
+	}
+	return firstExistingExecutable(candidates)
+}
+
+func firstExistingExecutable(candidates []string) string {
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if filepath.IsAbs(cand) {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+			continue
+		}
+		if resolved, err := exec.LookPath(cand); err == nil {
+			return resolved
+		}
+	}
+	return ""
+}
+
+func writeWatchState(port int, token string, deps Deps) (string, error) {
+	statePath, err := deps.watchStateFile()
+	if err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(watchStateFile{
+		PID:   os.Getpid(),
+		Port:  port,
+		Token: token,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encoding watch state: %w", err)
+	}
+	if err := writePrivateFile(statePath, encoded); err != nil {
+		return "", err
+	}
+	return statePath, nil
+}
+
+// RunWatch monitors clipboard for projects.
+func RunWatch() error {
+	return RunWatchWithDeps(Deps{})
+}
+
+// RunWatchWithDeps monitors clipboard for projects using deps.
+func RunWatchWithDeps(deps Deps) error {
+	if IsWatcherRunningWithDeps(deps) {
+		deps.notifyOK("Clipboard watcher is already running.")
+		return nil
+	}
+
+	token, err := GenerateSessionToken()
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", loopbackBindAddr)
+	if err != nil {
+		return fmt.Errorf("binding local watcher server: %w", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	statePath, err := writeWatchState(port, token, deps)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	defer func() {
+		_ = os.Remove(statePath)
+	}()
+
+	_ = ClearScopeHistoryWithDeps(ScopeHUD, deps)
+	state := &serverState{
+		Port:          port,
+		Token:         token,
+		IsWatchMode:   true,
+		HUDSizePreset: loadHUDSizePrefWithDeps(deps),
+		Deps:          deps,
+		ShutdownSig:   make(chan struct{}),
+	}
+	srv := &http.Server{
+		Handler:      newServerMux(state),
+		ReadTimeout:  serverReadTimeout,
+		WriteTimeout: serverWriteTimeout,
+	}
+	go func() {
+		if serveErr := srv.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
+			fmt.Printf("Watcher server stopped: %v\n", serveErr)
+		}
+	}()
+	defer func() {
+		_ = srv.Close()
+	}()
+
+	deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher active on 127.0.0.1:%d (monitor: %d)", port, deps.runtimeConfig().HUDMonitor))
+	deps.notifyDim("Triggers only when a .retasign project is open in a terminal. Press Ctrl+C to stop.")
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	coord := &watchCoordinator{state: state, port: port}
+	if clipText, clipErr := deps.readClipboard(); clipErr == nil {
+		projects := findOpenRetaProjects(deps)
+		hash := hashClipboardText(clipText)
+		if LooksLikeEditMarkdown(clipText) {
+			coord.lastEvalKey = hash + "|" + strings.Join(projects, "\n")
+		} else {
+			coord.lastNonMDHash = hash
+		}
+	}
+
+	return watchClipboardEvents(ctx, coord.handleClipboardUpdate)
+}
+
+func openWatchLogFile(deps Deps) (*os.File, error) {
+	logPath, err := deps.watchLogFile()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), defaultDirPerm); err != nil {
+		return nil, fmt.Errorf("creating log dir: %w", err)
+	}
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, statErr := os.Stat(logPath); statErr == nil && info.Size() > maxWatchLogBytes {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(logPath, flags, watchLogPerm)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", logPath, err)
+	}
+	return f, nil
+}
+
+// StartBackgroundWatch launches detached clipboard watcher.
+func StartBackgroundWatch(shouldWaitReady bool) (pid int, isStarted bool, err error) {
+	return StartBackgroundWatchWithDeps(shouldWaitReady, Deps{})
+}
+
+// StartBackgroundWatchWithDeps launches detached clipboard watcher using deps.
+func StartBackgroundWatchWithDeps(shouldWaitReady bool, deps Deps) (pid int, isStarted bool, err error) {
+	if st, _, ok := readWatchState(deps); ok && pingWatchState(st) {
+		return st.PID, false, nil
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return 0, false, fmt.Errorf("resolving reta executable: %w", err)
+	}
+	logFile, err := openWatchLogFile(deps)
+	if err != nil {
+		return 0, false, err
+	}
+
+	cmd := exec.Command(exePath, deps.workerArgs()...)
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	configureDetachedCmd(cmd)
+
+	if startErr := cmd.Start(); startErr != nil {
+		_ = logFile.Close()
+		return 0, false, fmt.Errorf("starting background watcher: %w", startErr)
+	}
+	childPID := cmd.Process.Pid
+	_ = logFile.Close()
+	_ = cmd.Process.Release()
+
+	if !shouldWaitReady {
+		return childPID, true, nil
+	}
+
+	deadline := time.Now().Add(watchReadyTimeout)
+	for time.Now().Before(deadline) {
+		if st, _, ok := readWatchState(deps); ok && pingWatchState(st) {
+			return st.PID, true, nil
+		}
+		time.Sleep(watchReadyPollInterval)
+	}
+	logPath, logErr := deps.watchLogFile()
+	if logErr != nil {
+		return childPID, true, fmt.Errorf("background watcher did not become ready (%w)", logErr)
+	}
+	return childPID, true, fmt.Errorf("background watcher did not become ready (check %s)", logPath)
+}
+
+// StopBackgroundWatch stops running clipboard watcher.
+func StopBackgroundWatch() (isStopped bool, pid int, err error) {
+	return StopBackgroundWatchWithDeps(Deps{})
+}
+
+// StopBackgroundWatchWithDeps stops running clipboard watcher using deps.
+func StopBackgroundWatchWithDeps(deps Deps) (isStopped bool, pid int, err error) {
+	st, statePath, ok := readWatchState(deps)
+	if !ok {
+		if statePath != "" {
+			_ = os.Remove(statePath)
+		}
+		return false, 0, nil
+	}
+	if !pingWatchState(st) {
+		_ = os.Remove(statePath)
+		return false, 0, nil
+	}
+
+	client := &http.Client{Timeout: watchStopTimeout}
+	stopURL := fmt.Sprintf("http://127.0.0.1:%d/api/hud/shutdown?token=%s", st.Port, st.Token)
+	req, reqErr := http.NewRequest(http.MethodPost, stopURL, nil)
+	if reqErr == nil {
+		if resp, doErr := client.Do(req); doErr == nil {
+			_ = resp.Body.Close()
+		}
+	}
+
+	deadline := time.Now().Add(watchStopTimeout)
+	for time.Now().Before(deadline) {
+		if !pingWatchState(st) {
+			_ = os.Remove(statePath)
+			return true, st.PID, nil
+		}
+		time.Sleep(watchReadyPollInterval)
+	}
+
+	if killErr := terminateWatchPID(st.PID); killErr != nil {
+		return false, st.PID, fmt.Errorf("stopping watcher PID %d: %w", st.PID, killErr)
+	}
+	_ = os.Remove(statePath)
+	return true, st.PID, nil
+}
+
+// PrintWatchStatus prints current watcher status.
+func PrintWatchStatus() {
+	PrintWatchStatusWithDeps(Deps{})
+}
+
+// PrintWatchStatusWithDeps prints current watcher status using deps.
+func PrintWatchStatusWithDeps(deps Deps) {
+	st := GetWatchStatusWithDeps(deps)
+	if st.IsRunning {
+		deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher is running (PID %d, port %d, monitor: %d).", st.PID, st.Port, st.Monitor))
+	} else {
+		deps.notifyDim("Clipboard HUD watcher is not running.")
+	}
+	if st.LogPath != "" {
+		deps.notifyDim(fmt.Sprintf("Log: %s", st.LogPath))
+	}
+}
+
+// PrintWatchStatus prints clipboard HUD watcher status.
+func PrintWatchStatus() {
+	PrintWatchStatusWithDeps(Deps{})
+}
+
+// PrintWatchStatusWithDeps prints clipboard HUD watcher status using deps.
+func PrintWatchStatusWithDeps(deps Deps) {
+	st := GetWatchStatusWithDeps(deps)
+	if st.IsRunning {
+		deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher is running (PID %d, port %d, monitor: %d).", st.PID, st.Port, st.Monitor))
+	} else {
+		deps.notifyDim("Clipboard HUD watcher is not running.")
+	}
+	if st.LogPath != "" {
+		deps.notifyDim(fmt.Sprintf("Log: %s", st.LogPath))
+	}
+}
+
+// GetWatchStatusWithDeps returns current watcher status.
+func GetWatchStatusWithDeps(deps Deps) WatchStatus {
+	rtCfg := deps.runtimeConfig()
+	status := WatchStatus{
+		HUDEnabled: rtCfg.HUDEnabled,
+		Monitor:    rtCfg.HUDMonitor,
+	}
+	if st, _, hasFile := readWatchState(deps); hasFile && pingWatchState(st) {
+		status.IsRunning = true
+		status.PID = st.PID
+		status.Port = st.Port
+	}
+	if logPath, err := deps.watchLogFile(); err == nil {
+		status.LogPath = displayPath(logPath)
+	}
+	return status
+}
