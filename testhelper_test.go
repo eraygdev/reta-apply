@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,26 +95,6 @@ func silenceStdio(t *testing.T) {
 		os.Stderr = origErr
 		_ = devNull.Close()
 	})
-}
-
-func assertExitCode(t *testing.T, err error, wantCode int) {
-	t.Helper()
-	if wantCode == 0 {
-		if err != nil {
-			t.Fatalf("expected nil error (exit 0), got %v", err)
-		}
-		return
-	}
-	if err == nil {
-		t.Fatalf("expected exit code %d, got nil error", wantCode)
-	}
-	var exitErr *ExitError
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("expected *ExitError(%d), got %T: %v", wantCode, err, err)
-	}
-	if exitErr.Code != wantCode {
-		t.Fatalf("exit code = %d, want %d (err: %v)", exitErr.Code, wantCode, err)
-	}
 }
 
 func defaultTestDeps() Deps {
