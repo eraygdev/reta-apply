@@ -906,36 +906,24 @@ func StopBackgroundWatchWithDeps(deps Deps) (isStopped bool, pid int, err error)
 	return true, st.PID, nil
 }
 
-// PrintWatchStatus prints current watcher status.
+// PrintWatchStatus prints watcher runtime status.
 func PrintWatchStatus() {
 	PrintWatchStatusWithDeps(Deps{})
 }
 
-// PrintWatchStatusWithDeps prints current watcher status using deps.
+// PrintWatchStatusWithDeps prints watcher runtime status using deps.
 func PrintWatchStatusWithDeps(deps Deps) {
 	st := GetWatchStatusWithDeps(deps)
-	if st.IsRunning {
-		deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher is running (PID %d, port %d, monitor: %d).", st.PID, st.Port, st.Monitor))
-	} else {
-		deps.notifyDim("Clipboard HUD watcher is not running.")
+	hudState := "off"
+	if st.HUDEnabled {
+		hudState = "on"
 	}
-	if st.LogPath != "" {
-		deps.notifyDim(fmt.Sprintf("Log: %s", st.LogPath))
-	}
-}
-
-// PrintWatchStatus prints clipboard HUD watcher status.
-func PrintWatchStatus() {
-	PrintWatchStatusWithDeps(Deps{})
-}
-
-// PrintWatchStatusWithDeps prints clipboard HUD watcher status using deps.
-func PrintWatchStatusWithDeps(deps Deps) {
-	st := GetWatchStatusWithDeps(deps)
 	if st.IsRunning {
-		deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher is running (PID %d, port %d, monitor: %d).", st.PID, st.Port, st.Monitor))
+		deps.notifyOK(fmt.Sprintf("Clipboard HUD watcher is running (PID %d, port %d, config hud=%s, monitor=%d)",
+			st.PID, st.Port, hudState, st.Monitor))
 	} else {
-		deps.notifyDim("Clipboard HUD watcher is not running.")
+		deps.notifyDim(fmt.Sprintf("Clipboard HUD watcher is stopped (config hud=%s, monitor=%d)",
+			hudState, st.Monitor))
 	}
 	if st.LogPath != "" {
 		deps.notifyDim(fmt.Sprintf("Log: %s", st.LogPath))
