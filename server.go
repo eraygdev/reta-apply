@@ -45,6 +45,7 @@ type serverState struct {
 	HUDGeneration     uint64
 	HUDTimerGen       uint64
 	LastHUDActive     time.Time
+	LastHUDLaunch     time.Time
 	HUDSizePreset     string
 	CachedHUDAnalysis *AnalyzeResult
 	CachedHUDRoot     string
@@ -668,6 +669,7 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.Lock()
+	wasActiveFullUI := s.HasActiveFullUI
 	s.HasActiveFullUI = true
 	port := s.Port
 	token := s.Token
@@ -677,8 +679,10 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 	if onActivity != nil {
 		onActivity()
 	}
-	if clearErr := ClearScopeHistoryWithDeps(ScopeWeb, deps); clearErr != nil {
-		warnf("%v", clearErr)
+	if !wasActiveFullUI {
+		if clearErr := ClearScopeHistoryWithDeps(ScopeWeb, deps); clearErr != nil {
+			warnf("%v", clearErr)
+		}
 	}
 	fullURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
 	openBrowser(fullURL)
@@ -690,21 +694,34 @@ func (s *serverState) handleAPIHUDDismiss(w http.ResponseWriter, r *http.Request
 		return
 	}
 	reqHash := strings.TrimSpace(r.URL.Query().Get("hash"))
+	reqGenStr := strings.TrimSpace(r.URL.Query().Get("gen"))
+	isBeacon := r.URL.Query().Get("beacon") == "1"
 	s.Lock()
 	curHash := hashClipboardText(s.Markdown)
-	if reqHash == "" || reqHash == curHash {
+	curGenStr := strconv.FormatUint(s.HUDGeneration, 10)
+	if isBeacon && reqHash == "" && curHash != "" && reqGenStr != curGenStr {
+		s.Unlock()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	isSameGen := reqGenStr == "" || reqGenStr == curGenStr
+	didDismiss := false
+	if (reqHash != "" && reqHash == curHash) || (reqHash == "" && isSameGen) {
 		s.DismissedHash = curHash
 		s.LastHUDActive = time.Time{}
 		s.HasActiveHUD = false
 		s.CachedHUDRev++
 		s.CachedHUDAnalysis = nil
+		didDismiss = true
 	}
 	shouldClose := s.IsWatchMode && !s.HasActiveHUD && !s.HasActiveFullUI
 	onIdle := s.OnIdleClose
 	deps := s.Deps
 	s.Unlock()
-	if clearErr := ClearScopeHistoryWithDeps(ScopeHUD, deps); clearErr != nil {
-		warnf("%v", clearErr)
+	if didDismiss {
+		if clearErr := ClearScopeHistoryWithDeps(ScopeHUD, deps); clearErr != nil {
+			warnf("%v", clearErr)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

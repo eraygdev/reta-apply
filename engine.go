@@ -32,6 +32,7 @@ const (
 	tokenByteLength        = 16
 	stepTokenBytes         = 4
 	minShrinkWarnBytes     = 500
+	largeDeleteWarnLines   = 10
 	maxWorkspaceScanFiles  = 5000
 	maxBasenameSuggestions = 3
 	maxPathlessProbeBytes  = 512 * 1024
@@ -604,6 +605,7 @@ func parsedOpFromAnalyzed(op AnalyzedOp) ParsedOp {
 type textReplacement struct {
 	start int
 	end   int
+	order int
 	text  string
 }
 
@@ -627,14 +629,22 @@ func collectOpReplacements(op AnalyzedOp) []textReplacement {
 }
 
 func applyTextReplacements(content string, reps []textReplacement) (string, error) {
-	sort.Slice(reps, func(i, j int) bool {
+	for i := range reps {
+		reps[i].order = i
+	}
+	sort.SliceStable(reps, func(i, j int) bool {
 		if reps[i].start != reps[j].start {
 			return reps[i].start > reps[j].start
 		}
-		return reps[i].end > reps[j].end
+		if reps[i].end != reps[j].end {
+			return reps[i].end > reps[j].end
+		}
+		// Apply later inserts first so earlier text stays first.
+		return reps[i].order > reps[j].order
 	})
 	for i := 1; i < len(reps); i++ {
-		if reps[i].end > reps[i-1].start || reps[i].start == reps[i-1].start {
+		bothZeroWidth := reps[i].start == reps[i].end && reps[i-1].start == reps[i-1].end
+		if reps[i].end > reps[i-1].start || (reps[i].start == reps[i-1].start && !bothZeroWidth) {
 			return "", fmt.Errorf("overlapping edits detected")
 		}
 	}
@@ -695,6 +705,32 @@ func applyMatchResults(analyzed *AnalyzedOp, spec matchOutcomeSpec) {
 	}
 }
 
+func applyPatchSafeguards(analyzed *AnalyzedOp, op ParsedOp, targetText string, cands []MatchCandidate, method MatchMethod, baseYellow bool) bool {
+	shouldForceYellow := baseYellow
+	if method == MethodAlreadyApplied || len(cands) == 0 {
+		return shouldForceYellow
+	}
+	if op.Kind != OpWriteFile && op.Kind != OpDeleteFile && isTrivialSearchAnchor(op.Find, op.Language) {
+		shouldForceYellow = true
+		analyzed.Warnings = appendUniqueWarning(analyzed.Warnings, "Short/generic search anchor; verify target line.")
+	}
+	if len(cands) == 1 && op.ScopeHint != "" && cands[0].ScopeName != "" &&
+		!scopeNamesEqual(op.ScopeHint, cands[0].ScopeName) && hasMatchingScopeInFile(targetText, op.ScopeHint) {
+		shouldForceYellow = true
+		analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
+			fmt.Sprintf("Matched inside '%s', but prompt mentioned '%s'.", cands[0].ScopeName, op.ScopeHint))
+	}
+	if op.Kind == OpDelete && len(cands) == 1 {
+		delLines := cands[0].EndLine - cands[0].StartLine + 1
+		if delLines >= largeDeleteWarnLines {
+			shouldForceYellow = true
+			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
+				fmt.Sprintf("Deletes %d lines; verify before applying.", delLines))
+		}
+	}
+	return shouldForceYellow
+}
+
 func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	hasVirtual := tracker.virtualModified[in.target.absPath]
 	isVirtualReplaced := tracker.virtualReplaced[in.target.absPath]
@@ -736,13 +772,14 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings,
 				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", depLabel, authors[0]))
 		}
+		shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
 		applyMatchResults(in.analyzed, matchOutcomeSpec{
 			op:                in.op,
 			candidates:        vCands,
 			bestScore:         vScore,
 			method:            vMethod,
 			reason:            vReason,
-			shouldForceYellow: true,
+			shouldForceYellow: shouldForceYellow,
 		})
 		return
 	}
@@ -777,13 +814,14 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 			depLabel := strings.Join(authors, ", ")
 			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings,
 				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", depLabel, authors[0]))
+			shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
 			applyMatchResults(in.analyzed, matchOutcomeSpec{
 				op:                in.op,
 				candidates:        vCands,
 				bestScore:         vScore,
 				method:            vMethod,
 				reason:            vReason,
-				shouldForceYellow: true,
+				shouldForceYellow: shouldForceYellow,
 			})
 			return
 		}
@@ -796,13 +834,15 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 		return
 	}
 
+	shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, in.target.diskState.Text, diskCands, diskMethod,
+		in.target.resolvedByBasename || in.target.inferredPathless)
 	applyMatchResults(in.analyzed, matchOutcomeSpec{
 		op:                in.op,
 		candidates:        diskCands,
 		bestScore:         diskScore,
 		method:            diskMethod,
 		reason:            diskReason,
-		shouldForceYellow: in.target.resolvedByBasename || in.target.inferredPathless,
+		shouldForceYellow: shouldForceYellow,
 	})
 
 	if hasVirtual && isVirtualValid && in.analyzed.CanApply {
@@ -1154,9 +1194,15 @@ func textMatchesIgnoringSingleEOFNewline(a, b string) bool {
 
 func spansOverlap(a, b MatchCandidate) bool {
 	if a.StartByte == a.EndByte && b.StartByte == b.EndByte {
-		return a.StartByte == b.StartByte
+		return false
 	}
-	return a.StartByte <= b.EndByte && b.StartByte <= a.EndByte
+	if a.StartByte == a.EndByte {
+		return a.StartByte >= b.StartByte && a.StartByte <= b.EndByte
+	}
+	if b.StartByte == b.EndByte {
+		return b.StartByte >= a.StartByte && b.StartByte <= a.EndByte
+	}
+	return a.StartByte < b.EndByte && b.StartByte < a.EndByte
 }
 
 func detectBatchOverlaps(ops []AnalyzedOp) {
@@ -1184,6 +1230,9 @@ func detectBatchOverlaps(ops []AnalyzedOp) {
 					msg := "Overlaps with another edit in this file; apply one at a time."
 					ops[ia].Warnings = appendUniqueWarning(ops[ia].Warnings, msg)
 					ops[ib].Warnings = appendUniqueWarning(ops[ib].Warnings, msg)
+					if ops[ib].Tier == TierGreen {
+						ops[ib].Tier = TierYellow
+					}
 				}
 			}
 		}
@@ -1202,10 +1251,12 @@ func appendUniqueWarning(warnings []string, msg string) []string {
 func detectFileFormatting(fileBytes []byte) (hasBOM bool, isCRLF bool) {
 	hasBOM = bytes.HasPrefix(fileBytes, []byte(utf8BOM))
 	raw := strings.TrimPrefix(string(fileBytes), utf8BOM)
-	if strings.Contains(raw, "\r\n") && !strings.Contains(strings.ReplaceAll(raw, "\r\n", ""), "\n") {
-		isCRLF = true
+	crlfCount := strings.Count(raw, "\r\n")
+	if crlfCount == 0 {
+		return hasBOM, false
 	}
-	return hasBOM, isCRLF
+	lfOnlyCount := strings.Count(strings.ReplaceAll(raw, "\r\n", ""), "\n")
+	return hasBOM, crlfCount >= lfOnlyCount
 }
 
 func restoreFileFormatting(content string, hasBOM, isCRLF bool) string {
@@ -1266,8 +1317,11 @@ func prepareSequentialFileMutation(absPath string, ops []AnalyzedOp, fileMode os
 				if score < minYellowScore && op.Tier != TierRed {
 					return fileMutation{}, fmt.Errorf("low-confidence match for %s on updated %s (%d%%)", op.ID, filepath.Base(absPath), score)
 				}
+				prevIdx := opToApply.SelectedIdx
 				opToApply.Candidates = cands
-				if opToApply.SelectedIdx < 0 || opToApply.SelectedIdx >= len(cands) {
+				if len(op.Candidates) > 0 && prevIdx >= 0 && prevIdx < len(op.Candidates) {
+					opToApply.SelectedIdx = selectSequentialCandidateIdx(cands, op.Candidates[prevIdx])
+				} else if opToApply.SelectedIdx < 0 || opToApply.SelectedIdx >= len(cands) {
 					opToApply.SelectedIdx = 0
 				}
 			}
@@ -1289,6 +1343,28 @@ func prepareSequentialFileMutation(absPath string, ops []AnalyzedOp, fileMode os
 		mode:    fileMode,
 		opIDs:   opIDsForOps(ops),
 	}, nil
+}
+
+func selectSequentialCandidateIdx(cands []MatchCandidate, prev MatchCandidate) int {
+	if len(cands) <= 1 {
+		return 0
+	}
+	bestIdx := 0
+	bestDist := 1<<30 - 1
+	bestScopeMatch := false
+	for i, c := range cands {
+		isScopeMatch := prev.ScopeName != "" && scopeNamesEqual(c.ScopeName, prev.ScopeName)
+		dist := c.StartLine - prev.StartLine
+		if dist < 0 {
+			dist = -dist
+		}
+		if (isScopeMatch && !bestScopeMatch) || (isScopeMatch == bestScopeMatch && dist < bestDist) {
+			bestIdx = i
+			bestDist = dist
+			bestScopeMatch = isScopeMatch
+		}
+	}
+	return bestIdx
 }
 
 func prepareFileMutation(absPath string, ops []AnalyzedOp) (fileMutation, error) {

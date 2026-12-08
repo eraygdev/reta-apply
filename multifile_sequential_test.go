@@ -200,3 +200,124 @@ func TestSequentialWriteFileAndPatch(t *testing.T) {
 		t.Fatalf("expected original content after undo, got:\n%s", string(restored))
 	}
 }
+
+func TestTierClassificationSafeguardsAndMatching(t *testing.T) {
+	t.Run("comment and blank line matching", func(t *testing.T) {
+		fileContent := "package demo\n\nfunc calc(a, b int) int {\n\t// existing comment\n\tx := a + b\n\n\treturn x * 2\n}\n"
+
+		codeTokOp := ParsedOp{
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     "func calc(a, b int) int {\n\tx := a + b\n\n\treturn x * 2\n}",
+			Replace:  "func calc(a, b int) int {\n\treturn (a + b) * 2\n}",
+		}
+		cands, score, method, _ := LocateMatches(fileContent, codeTokOp)
+		if len(cands) != 1 || method != MethodCodeTokens || score != codeTokenFormatScore {
+			t.Fatalf("LocateMatches(comment diff) = (len=%d, %d, %s), want (1, %d, %s)", len(cands), score, method, codeTokenFormatScore, MethodCodeTokens)
+		}
+
+		blankOp := ParsedOp{
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     "x := a + b\nreturn x * 2",
+			Replace:  "return (a + b) * 2",
+		}
+		bCands, bScore, bMethod, _ := LocateMatches(fileContent, blankOp)
+		if len(bCands) != 1 || bMethod != MethodIndent || bScore != blankDiffMatchScore {
+			t.Fatalf("LocateMatches(blank diff) = (len=%d, %d, %s), want (1, %d, %s)", len(bCands), bScore, bMethod, blankDiffMatchScore, MethodIndent)
+		}
+	})
+
+	t.Run("semantic mismatch penalized below yellow", func(t *testing.T) {
+		fileContent := "package demo\n\nfunc connect(host string) int {\n\ttimeout := 60\n\tif host != \"\" {\n\t\treturn timeout\n\t}\n\treturn 0\n}\n"
+		op := ParsedOp{
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     "func connect(host string) int {\n\ttimeout := 30\n\tif host == \"\" {\n\t\treturn timeout\n\t}\n\treturn 0\n}",
+			Replace:  "func connect(host string) int {\n\treturn 1\n}",
+		}
+		cands, score, method, reason := LocateMatches(fileContent, op)
+		if len(cands) == 0 || method != MethodFuzzy || score >= minYellowScore {
+			t.Fatalf("LocateMatches(semantic mismatch) = (len=%d, %d, %s, %q), want Fuzzy < %d", len(cands), score, method, reason, minYellowScore)
+		}
+	})
+
+	t.Run("rust lifetime and quote sensitivity", func(t *testing.T) {
+		rustFile := "fn parse<'a>(input: &'a str) -> &'a str {\n    input.trim()\n}\n"
+		rustOp := ParsedOp{
+			FilePath: "lib.rs",
+			Language: "rust",
+			Kind:     OpReplace,
+			Find:     "fn parse<'a>(input: &'a str) -> &'a str { input.trim() }",
+			Replace:  "fn parse<'a>(input: &'a str) -> &'a str { input }",
+		}
+		cands, _, method, _ := LocateMatches(rustFile, rustOp)
+		if len(cands) != 1 || method != MethodTokenFormat {
+			t.Fatalf("Rust lifetime token match = (len=%d, %s), want (1, token_format)", len(cands), method)
+		}
+
+		goFile := "package main\nvar r = 'a'\n"
+		goOp := ParsedOp{
+			FilePath: "main.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     `var r = "a"`,
+			Replace:  `var r = "b"`,
+		}
+		_, _, goMethod, _ := LocateMatches(goFile, goOp)
+		if goMethod == MethodTokenFormat {
+			t.Fatalf("Go single vs double quote should not match as MethodTokenFormat")
+		}
+	})
+
+	t.Run("safeguards weak anchor scope mismatch overlap and multi-insert", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		root := setupApplyWorkspace(t, map[string]string{
+			"main.go": "package main\n\nfunc handleAuth() error {\n\treturn nil\n}\n\nfunc handleAdmin() error {\n\tprintln(1)\n\treturn errSentinel\n}\n",
+		})
+
+		ops := []ParsedOp{
+			{
+				Index: 1, FilePath: "main.go", Language: "go", Kind: OpReplace,
+				Find: "return nil", Replace: "return errAuth",
+			},
+			{
+				Index: 2, FilePath: "main.go", Language: "go", Kind: OpReplace,
+				ScopeHint: "handleAuth",
+				Find:      "\tprintln(1)\n\treturn errSentinel",
+				Replace:   "\tprintln(2)\n\treturn errSentinel",
+			},
+			{
+				Index: 3, FilePath: "main.go", Language: "go", Kind: OpReplace,
+				Find:    "\tprintln(1)\n\treturn errSentinel",
+				Replace: "\tprintln(3)\n\treturn errSentinel",
+			},
+		}
+		res, err := AnalyzeWorkspaceForScope(root, ops, ScopeWeb)
+		if err != nil {
+			t.Fatalf("AnalyzeWorkspaceForScope: %v", err)
+		}
+		if res.Operations[0].Tier != TierYellow {
+			t.Fatalf("weak anchor tier = %s, want yellow", res.Operations[0].Tier)
+		}
+		if res.Operations[1].Tier != TierYellow {
+			t.Fatalf("scope mismatch tier = %s, want yellow", res.Operations[1].Tier)
+		}
+		if res.Operations[2].Tier != TierYellow {
+			t.Fatalf("overlapping edit tier = %s, want yellow", res.Operations[2].Tier)
+		}
+
+		insertOps := []ParsedOp{
+			{Index: 1, FilePath: "main.go", Language: "go", Kind: OpInsertBefore, Find: "\tprintln(1)", Replace: "\t// first"},
+			{Index: 2, FilePath: "main.go", Language: "go", Kind: OpInsertBefore, Find: "\tprintln(1)", Replace: "\t// second"},
+		}
+		if _, err := ApplySelectedWithScope(ApplyRequest{Root: root, RawOps: insertOps, SelectedIDs: map[string]int{"op-1": 0, "op-2": 0}, Scope: ScopeWeb}); err != nil {
+			t.Fatalf("dual insert before failed: %v", err)
+		}
+		got := readTestFile(t, filepath.Join(root, "main.go"))
+		assertContains(t, got, "\t// first\n\t// second\n\tprintln(1)")
+	})
+}

@@ -239,7 +239,9 @@ function loadHUDState(isInitial) {
         }
         if (data.timer_gen && data.timer_gen !== hudTimerGen) {
           hudTimerGen = data.timer_gen;
-          resetAutoDismissTimer();
+          if (!isAutoDismissCanceled) {
+            resetAutoDismissTimer();
+          }
         }
       }
 
@@ -451,10 +453,14 @@ function dismissHUD() {
   isDismissed = true;
   cancelAutoDismiss();
   clearHUDPollTimer();
-  var dismissURL = "/api/hud/dismiss";
+  var params = [];
   if (hudMarkdownHash) {
-    dismissURL += "?hash=" + encodeURIComponent(hudMarkdownHash);
+    params.push("hash=" + encodeURIComponent(hudMarkdownHash));
   }
+  if (hudGeneration > 0) {
+    params.push("gen=" + encodeURIComponent(String(hudGeneration)));
+  }
+  var dismissURL = "/api/hud/dismiss" + (params.length ? "?" + params.join("&") : "");
   hudFetch(dismissURL, { method: "POST" })
     .catch(function () {})
     .finally(function () {
@@ -554,9 +560,12 @@ window.addEventListener("pagehide", function () {
     return;
   }
   isDismissed = true;
-  var url = "/api/hud/dismiss?token=" + encodeURIComponent(token);
+  var url = "/api/hud/dismiss?beacon=1&token=" + encodeURIComponent(token);
   if (hudMarkdownHash) {
     url += "&hash=" + encodeURIComponent(hudMarkdownHash);
+  }
+  if (hudGeneration > 0) {
+    url += "&gen=" + encodeURIComponent(String(hudGeneration));
   }
   navigator.sendBeacon(url);
 });

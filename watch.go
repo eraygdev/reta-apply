@@ -571,8 +571,8 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 	}
 	isSameActiveHUD := isCopyEvent &&
 		wc.state.DismissedHash == "" &&
-		!wc.state.LastHUDActive.IsZero() &&
-		time.Since(wc.state.LastHUDActive) < hudActiveGrace &&
+		!wc.state.LastHUDLaunch.IsZero() &&
+		time.Since(wc.state.LastHUDLaunch) < hudActiveGrace &&
 		hashClipboardText(wc.state.Markdown) == hash
 	if isSameActiveHUD && wc.state.HasActiveHUD {
 		wc.state.Root = bestRoot
@@ -586,6 +586,7 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 		wc.logf("resetting HUD countdown for %s (%d op(s))", bestRoot, len(rawOps))
 		return
 	}
+	now := time.Now()
 	wc.state.Root = bestRoot
 	wc.state.Markdown = text
 	wc.state.RawOps = rawOps
@@ -596,7 +597,8 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 	wc.state.HUDTimerGen++
 	wc.state.CachedHUDRev++
 	wc.state.CachedHUDAnalysis = nil
-	wc.state.LastHUDActive = time.Now()
+	wc.state.LastHUDActive = now
+	wc.state.LastHUDLaunch = now
 	sizePreset := wc.state.HUDSizePreset
 	token := wc.state.Token
 	wc.state.Unlock()

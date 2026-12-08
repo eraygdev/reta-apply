@@ -30,6 +30,7 @@ const (
 	MethodExact          MatchMethod = "exact"
 	MethodIndent         MatchMethod = "indent"
 	MethodTokenFormat    MatchMethod = "token_format"
+	MethodCodeTokens     MatchMethod = "code_tokens"
 	MethodFuzzy          MatchMethod = "fuzzy"
 	MethodAlreadyApplied MatchMethod = "already_applied"
 	MethodNone           MatchMethod = "none"

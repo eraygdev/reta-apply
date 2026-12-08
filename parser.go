@@ -470,7 +470,10 @@ func (p *markdownParser) processFence(fence fencedBlock) {
 	default:
 		if !hasExplicitTarget {
 			if filePath == "" && (len(p.ops) > 0 || p.hasPendingFind) {
-				return
+				normLang := normalizeFenceLang(fence.Lang)
+				if fence.Lang == "" || nonCodeFenceLangs[normLang] {
+					return
+				}
 			}
 			if filePath != "" && len(candFiles) == 0 && isNonTargetFenceForFile(filePath, fence.Lang) {
 				return
@@ -622,6 +625,10 @@ func (p *markdownParser) flushPendingFind() {
 				ParseError:     "Find block had no matching Replace block.",
 			})
 		}
+		p.clearPendingFind()
+		return
+	}
+	if p.pendingFile == "" && len(p.ops) > 0 {
 		p.clearPendingFind()
 		return
 	}

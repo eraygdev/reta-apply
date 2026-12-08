@@ -337,3 +337,27 @@ func TestDisableChromiumTranslateFirstExeAndDisabledWatch(t *testing.T) {
 		t.Fatal("handleClipboardUpdate must be a no-op when HUD is disabled")
 	}
 }
+
+func TestHUDDismissIgnoresStaleUninitializedBeacon(t *testing.T) {
+	state := &serverState{
+		Token:         "tok",
+		Markdown:      "```go\nfunc a() {}\n```",
+		HasActiveHUD:  true,
+		HUDGeneration: 2,
+	}
+	mux := newServerMux(state)
+
+	staleReq := httptest.NewRequest(http.MethodPost, "/api/hud/dismiss?beacon=1&gen=1&token=tok", nil)
+	staleRec := httptest.NewRecorder()
+	mux.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusOK || !state.HasActiveHUD {
+		t.Fatalf("stale uninitialized beacon should not dismiss gen 2 HUD (HasActiveHUD=%v)", state.HasActiveHUD)
+	}
+
+	validReq := httptest.NewRequest(http.MethodPost, "/api/hud/dismiss?beacon=1&gen=2&token=tok", nil)
+	validRec := httptest.NewRecorder()
+	mux.ServeHTTP(validRec, validReq)
+	if validRec.Code != http.StatusOK || state.HasActiveHUD {
+		t.Fatalf("matching gen 2 dismiss should close HUD (HasActiveHUD=%v)", state.HasActiveHUD)
+	}
+}

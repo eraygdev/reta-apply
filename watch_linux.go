@@ -176,6 +176,9 @@ func runWaylandWatch(ctx context.Context, wlPaste string, onEvent func(isCopyEve
 		if ctx.Err() != nil {
 			break
 		}
+		if len(findOpenTerminalDirs("")) == 0 {
+			continue
+		}
 		onEvent(true)
 	}
 	_ = cmd.Wait()
