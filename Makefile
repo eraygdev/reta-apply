@@ -64,4 +64,5 @@ include $(RETA_BASE)
 #       report
 # ===========================================================================
 
-TEST_CMD ?= $(if $(wildcard tests/run.sh),bash tests/run.sh,pytest)
+TEST_CMD = go test -v ./...
+

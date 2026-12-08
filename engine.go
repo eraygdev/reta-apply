@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -160,10 +159,12 @@ func normalizeScope(scope string) string {
 }
 
 func isProtectedTarget(base, relPosix string) bool {
-	if protectedPaths[base] || strings.HasPrefix(relPosix, ".git/") {
+	lowerBase := strings.ToLower(base)
+	lowerRel := strings.ToLower(relPosix)
+	if protectedPaths[lowerBase] || lowerRel == ".git" || strings.HasPrefix(lowerRel, ".git/") || strings.Contains(lowerRel, "/.git/") {
 		return true
 	}
-	return isEnvSecretFile(base)
+	return isEnvSecretFile(lowerBase)
 }
 
 func resolveSafeProjectPath(root, rawPath string) (abs string, rel string, err error) {
@@ -173,23 +174,15 @@ func resolveSafeProjectPath(root, rawPath string) (abs string, rel string, err e
 	if clean == "" {
 		return "", "", fmt.Errorf("target file path is empty")
 	}
-
-	resolvedRoot := resolveAbs(root)
-	absPath := filepath.Clean(filepath.Join(resolvedRoot, clean))
-	resolvedTarget, symErr := resolveExistingAncestor(absPath)
-	if symErr != nil {
-		return "", "", fmt.Errorf("resolving path '%s': %w", rawPath, symErr)
-	}
-
-	if !isWithinDir(resolvedRoot, resolvedTarget, false) {
-		return "", "", fmt.Errorf("path '%s' escapes project root", rawPath)
-	}
-	relPath, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	_, resolvedTarget, relPosix, err := resolvePathWithinRoot(pathCheckRequest{
+		root:             root,
+		rawPath:          clean,
+		shouldAllowAbs:   false,
+		shouldAllowEqual: false,
+	})
 	if err != nil {
-		return "", "", fmt.Errorf("path '%s' escapes project root", rawPath)
+		return "", "", err
 	}
-
-	relPosix := filepath.ToSlash(relPath)
 	base := filepath.Base(resolvedTarget)
 	if isProtectedTarget(base, relPosix) {
 		return "", "", fmt.Errorf("modifying protected file '%s' is disallowed", relPosix)
@@ -207,29 +200,12 @@ func scopeDirPath(scope string, deps Deps) (string, error) {
 
 func loadScopeIndex(scopeDir string) (undoScopeIndex, error) {
 	var idx undoScopeIndex
-	statePath := filepath.Join(scopeDir, undoStateFile)
-	rawBytes, err := os.ReadFile(statePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return idx, nil
-		}
-		return idx, fmt.Errorf("reading %s: %w", statePath, err)
-	}
-	if len(bytes.TrimSpace(rawBytes)) == 0 {
-		return idx, nil
-	}
-	if err := json.Unmarshal(rawBytes, &idx); err != nil {
-		return idx, fmt.Errorf("parsing %s: %w", statePath, err)
-	}
-	return idx, nil
+	_, err := readJSONFile(filepath.Join(scopeDir, undoStateFile), &idx)
+	return idx, err
 }
 
 func saveScopeIndex(scopeDir string, idx undoScopeIndex) error {
-	encoded, err := json.Marshal(idx)
-	if err != nil {
-		return fmt.Errorf("encoding undo state: %w", err)
-	}
-	return writePrivateFile(filepath.Join(scopeDir, undoStateFile), encoded)
+	return writePrivateJSON(filepath.Join(scopeDir, undoStateFile), idx)
 }
 
 // ClearScopeHistory deletes scope history.
@@ -292,6 +268,7 @@ type workspaceTracker struct {
 	diskFiles       map[string]diskFileState
 	virtualFiles    map[string]diskFileState
 	virtualModified map[string]bool
+	virtualReplaced map[string]bool
 	virtualAuthors  map[string][]string
 }
 
@@ -301,6 +278,7 @@ func newWorkspaceTracker(root string) *workspaceTracker {
 		diskFiles:       make(map[string]diskFileState),
 		virtualFiles:    make(map[string]diskFileState),
 		virtualModified: make(map[string]bool),
+		virtualReplaced: make(map[string]bool),
 		virtualAuthors:  make(map[string][]string),
 	}
 }
@@ -386,6 +364,15 @@ func (wt *workspaceTracker) resolveSinglePath(rawPath string, shouldAllowBasenam
 }
 
 func (wt *workspaceTracker) probeTargetMatches(target resolvedTarget, op ParsedOp) (int, MatchMethod) {
+	if wt.virtualReplaced[target.absPath] {
+		if vState, err := wt.currentVirtual(target.absPath); err == nil && vState.Exists {
+			cands, score, method, _ := LocateMatches(vState.Text, op)
+			if method == MethodAlreadyApplied || len(cands) > 0 {
+				return score, method
+			}
+		}
+		return 0, MethodNone
+	}
 	if target.diskState.Exists {
 		cands, score, method, _ := LocateMatches(target.diskState.Text, op)
 		if method == MethodAlreadyApplied || len(cands) > 0 {
@@ -567,6 +554,7 @@ func (wt *workspaceTracker) advanceVirtual(absPath string, analyzed AnalyzedOp) 
 		}
 		wt.virtualFiles[absPath] = diskFileState{Exists: false}
 		wt.virtualModified[absPath] = true
+		wt.virtualReplaced[absPath] = true
 		wt.virtualAuthors[absPath] = append(wt.virtualAuthors[absPath], analyzed.ID)
 	case OpWriteFile:
 		if !analyzed.CanApply {
@@ -574,6 +562,7 @@ func (wt *workspaceTracker) advanceVirtual(absPath string, analyzed AnalyzedOp) 
 		}
 		wt.virtualFiles[absPath] = diskFileState{Text: normalizeText(analyzed.Replace), Exists: true}
 		wt.virtualModified[absPath] = true
+		wt.virtualReplaced[absPath] = true
 		wt.virtualAuthors[absPath] = append(wt.virtualAuthors[absPath], analyzed.ID)
 	default:
 		if !analyzed.CanApply || len(analyzed.Candidates) == 0 {
@@ -607,29 +596,37 @@ func parsedOpFromAnalyzed(op AnalyzedOp) ParsedOp {
 		Kind:       op.Kind,
 		Find:       op.Find,
 		Replace:    op.Replace,
+		ScopeHint:  op.ScopeHint,
 		HasElision: op.HasElision,
 	}
 }
 
-func patchTextWithOp(text string, op AnalyzedOp) string {
-	type replacement struct {
-		start int
-		end   int
-		text  string
+type textReplacement struct {
+	start int
+	end   int
+	text  string
+}
+
+func collectOpReplacements(op AnalyzedOp) []textReplacement {
+	if len(op.Candidates) == 0 {
+		return nil
 	}
-	var reps []replacement
 	if op.Kind == OpReplaceAll {
+		reps := make([]textReplacement, 0, len(op.Candidates))
 		for _, cand := range op.Candidates {
-			reps = append(reps, replacement{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText})
+			reps = append(reps, textReplacement{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText})
 		}
-	} else if len(op.Candidates) > 0 {
-		selIdx := op.SelectedIdx
-		if selIdx < 0 || selIdx >= len(op.Candidates) {
-			selIdx = 0
-		}
-		cand := op.Candidates[selIdx]
-		reps = append(reps, replacement{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText})
+		return reps
 	}
+	selIdx := op.SelectedIdx
+	if selIdx < 0 || selIdx >= len(op.Candidates) {
+		selIdx = 0
+	}
+	cand := op.Candidates[selIdx]
+	return []textReplacement{{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText}}
+}
+
+func applyTextReplacements(content string, reps []textReplacement) (string, error) {
 	sort.Slice(reps, func(i, j int) bool {
 		if reps[i].start != reps[j].start {
 			return reps[i].start > reps[j].start
@@ -638,15 +635,23 @@ func patchTextWithOp(text string, op AnalyzedOp) string {
 	})
 	for i := 1; i < len(reps); i++ {
 		if reps[i].end > reps[i-1].start || reps[i].start == reps[i-1].start {
-			return text
+			return "", fmt.Errorf("overlapping edits detected")
 		}
 	}
-	out := text
+	out := content
 	for _, r := range reps {
 		if r.start < 0 || r.end > len(out) || r.start > r.end {
 			continue
 		}
 		out = out[:r.start] + r.text + out[r.end:]
+	}
+	return out, nil
+}
+
+func patchTextWithOp(text string, op AnalyzedOp) string {
+	out, err := applyTextReplacements(text, collectOpReplacements(op))
+	if err != nil {
+		return text
 	}
 	return out
 }
@@ -667,7 +672,7 @@ func applyMatchResults(analyzed *AnalyzedOp, spec matchOutcomeSpec) {
 	case len(spec.candidates) == 1:
 		if spec.bestScore >= exactMatchScore && !spec.shouldForceYellow {
 			analyzed.Tier = TierGreen
-		} else if spec.bestScore >= minYellowScore || (spec.bestScore >= exactMatchScore && spec.shouldForceYellow) {
+		} else if spec.bestScore >= minYellowScore {
 			analyzed.Tier = TierYellow
 		} else {
 			analyzed.Tier = TierRed
@@ -692,13 +697,53 @@ func applyMatchResults(analyzed *AnalyzedOp, spec matchOutcomeSpec) {
 
 func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	hasVirtual := tracker.virtualModified[in.target.absPath]
+	isVirtualReplaced := tracker.virtualReplaced[in.target.absPath]
 	vState, vErr := tracker.currentVirtual(in.target.absPath)
 	isVirtualValid := vErr == nil && vState.Exists
+
+	if hasVirtual && !isVirtualValid {
+		authors := tracker.virtualAuthors[in.target.absPath]
+		in.analyzed.Tier = TierRed
+		in.analyzed.Blocked = true
+		in.analyzed.Reason = fmt.Sprintf("File '%s' was deleted by an earlier edit (%s).", in.target.relPath, strings.Join(authors, ", "))
+		return
+	}
 
 	if !in.target.diskState.Exists && (!hasVirtual || !isVirtualValid) {
 		in.analyzed.Tier = TierRed
 		in.analyzed.Blocked = true
 		in.analyzed.Reason = missingFileReason(in.target.relPath, in.target.ambiguousMatches)
+		return
+	}
+
+	if isVirtualReplaced && isVirtualValid {
+		authors := tracker.virtualAuthors[in.target.absPath]
+		in.analyzed.DependsOn = append([]string(nil), authors...)
+		vCands, vScore, vMethod, vReason := LocateMatches(vState.Text, in.op)
+		if vMethod == MethodAlreadyApplied {
+			applyMatchResults(in.analyzed, matchOutcomeSpec{
+				op:                in.op,
+				candidates:        vCands,
+				bestScore:         vScore,
+				method:            vMethod,
+				reason:            "Already applied after earlier edit in this message.",
+				shouldForceYellow: true,
+			})
+			return
+		}
+		if len(vCands) > 0 {
+			depLabel := strings.Join(authors, ", ")
+			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings,
+				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", depLabel, authors[0]))
+		}
+		applyMatchResults(in.analyzed, matchOutcomeSpec{
+			op:                in.op,
+			candidates:        vCands,
+			bestScore:         vScore,
+			method:            vMethod,
+			reason:            vReason,
+			shouldForceYellow: true,
+		})
 		return
 	}
 
@@ -821,6 +866,7 @@ func analyzeSingleOp(tracker *workspaceTracker, index int, op ParsedOp) (Analyze
 		Find:        op.Find,
 		Replace:     op.Replace,
 		RawMarkdown: op.RawMarkdown,
+		ScopeHint:   op.ScopeHint,
 		HasElision:  op.HasElision,
 		Warnings:    append([]string(nil), op.Warnings...),
 	}
@@ -1264,54 +1310,18 @@ func prepareFileMutation(absPath string, ops []AnalyzedOp) (fileMutation, error)
 	hasBOM, isCRLF := detectFileFormatting(fileBytes)
 	content := normalizeText(string(fileBytes))
 
-	type replacement struct {
-		start int
-		end   int
-		text  string
-	}
-	var reps []replacement
-
+	var reps []textReplacement
 	for _, op := range ops {
-		if len(op.Candidates) == 0 {
-			continue
-		}
-		if op.Kind == OpReplaceAll {
-			for _, cand := range op.Candidates {
-				reps = append(reps, replacement{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText})
-			}
-			continue
-		}
-		selIdx := op.SelectedIdx
-		if selIdx < 0 || selIdx >= len(op.Candidates) {
-			selIdx = 0
-		}
-		cand := op.Candidates[selIdx]
-		reps = append(reps, replacement{start: cand.StartByte, end: cand.EndByte, text: cand.ReplaceText})
+		reps = append(reps, collectOpReplacements(op)...)
 	}
-
-	sort.Slice(reps, func(i, j int) bool {
-		if reps[i].start != reps[j].start {
-			return reps[i].start > reps[j].start
-		}
-		return reps[i].end > reps[j].end
-	})
-
-	for i := 1; i < len(reps); i++ {
-		if reps[i].end > reps[i-1].start || reps[i].start == reps[i-1].start {
-			return fileMutation{}, fmt.Errorf("overlapping edits detected in %s", filepath.Base(absPath))
-		}
-	}
-
-	for _, r := range reps {
-		if r.start < 0 || r.end > len(content) || r.start > r.end {
-			continue
-		}
-		content = content[:r.start] + r.text + content[r.end:]
+	patched, patchErr := applyTextReplacements(content, reps)
+	if patchErr != nil {
+		return fileMutation{}, fmt.Errorf("overlapping edits detected in %s", filepath.Base(absPath))
 	}
 
 	return fileMutation{
 		absPath: absPath,
-		content: []byte(restoreFileFormatting(content, hasBOM, isCRLF)),
+		content: []byte(restoreFileFormatting(patched, hasBOM, isCRLF)),
 		mode:    fileMode,
 		opIDs:   opIDsForOps(ops),
 	}, nil
@@ -1341,16 +1351,8 @@ func rollbackBeforeSnapshots(snaps []*undoFileSnapshot) error {
 			}
 			continue
 		}
-		mode := snap.BeforeMode
-		if mode == 0 {
-			mode = defaultFilePerm
-		}
-		if wErr := writeFileWithDir(snap.AbsPath, snap.BeforeBytes, mode); wErr != nil {
+		if wErr := writeFileWithMode(snap.AbsPath, snap.BeforeBytes, snap.BeforeMode); wErr != nil {
 			errs = append(errs, wErr)
-			continue
-		}
-		if chErr := os.Chmod(snap.AbsPath, mode); chErr != nil {
-			errs = append(errs, fmt.Errorf("restoring permissions on %s: %w", snap.RelPosix, chErr))
 		}
 	}
 	return errors.Join(errs...)
@@ -1460,11 +1462,7 @@ func recordStepInScope(in stepRecordInput) error {
 		AppliedIDs: append([]string(nil), in.appliedIDs...),
 		Files:      records,
 	}
-	metaBytes, err := json.Marshal(meta)
-	if err != nil {
-		return fmt.Errorf("encoding undo step metadata: %w", err)
-	}
-	if err := writePrivateFile(filepath.Join(stepDir, undoMetaFile), metaBytes); err != nil {
+	if err := writePrivateJSON(filepath.Join(stepDir, undoMetaFile), meta); err != nil {
 		return err
 	}
 
@@ -1519,23 +1517,12 @@ func restoreStepSnapshots(in restoreStepInput) (int, error) {
 			errs = append(errs, fmt.Errorf("reading snapshot %s: %w", rec.RelPosix, readErr))
 			continue
 		}
-		if mkErr := os.MkdirAll(filepath.Dir(targetAbs), defaultDirPerm); mkErr != nil {
-			errs = append(errs, fmt.Errorf("creating dir for %s: %w", rec.RelPosix, mkErr))
-			continue
-		}
 		mode := rec.AfterMode
 		if in.isUndo {
 			mode = rec.BeforeMode
 		}
-		if mode == 0 {
-			mode = defaultFilePerm
-		}
-		if wErr := os.WriteFile(targetAbs, snapBytes, mode); wErr != nil {
-			errs = append(errs, fmt.Errorf("writing %s: %w", rec.RelPosix, wErr))
-			continue
-		}
-		if chErr := os.Chmod(targetAbs, mode); chErr != nil {
-			errs = append(errs, fmt.Errorf("setting permissions on %s: %w", rec.RelPosix, chErr))
+		if wErr := writeFileWithMode(targetAbs, snapBytes, mode); wErr != nil {
+			errs = append(errs, wErr)
 			continue
 		}
 		restoredCount++
@@ -1596,13 +1583,13 @@ func transitionScopeStep(scope, fallbackRoot string, isUndo bool, deps Deps) (co
 	}
 
 	stepDir := filepath.Join(scopeDir, undoStepsDir, targetID)
-	metaBytes, err := os.ReadFile(filepath.Join(stepDir, undoMetaFile))
-	if err != nil {
-		return 0, nil, fmt.Errorf("reading undo metadata: %w", err)
-	}
 	var meta undoStepMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		return 0, nil, fmt.Errorf("parsing undo metadata: %w", err)
+	ok, err := readJSONFile(filepath.Join(stepDir, undoMetaFile), &meta)
+	if err != nil {
+		return 0, nil, fmt.Errorf("loading undo metadata: %w", err)
+	}
+	if !ok {
+		return 0, nil, fmt.Errorf("loading undo metadata: %w", os.ErrNotExist)
 	}
 
 	targetRoot := resolveRestoreRoot(meta.Root, fallbackRoot, deps)

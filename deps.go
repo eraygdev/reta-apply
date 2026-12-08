@@ -125,6 +125,22 @@ func (d Deps) watchStateFile() (string, error) {
 	return filepath.Join(dir, "watch.json"), nil
 }
 
+func (d Deps) watchLockFile() (string, error) {
+	dir, err := d.cacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "watch.lock"), nil
+}
+
+func (d Deps) watchStartLockFile() (string, error) {
+	dir, err := d.cacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "watch.start.lock"), nil
+}
+
 func (d Deps) watchLogFile() (string, error) {
 	dir, err := d.cacheDir()
 	if err != nil {

@@ -10,7 +10,7 @@ var DRAG_THRESHOLD_PX = 4;
 
 var MAX_INPUT_HISTORY = 50;
 
-var token = new URLSearchParams(window.location.search).get("token");
+var token = window.RetaApplyCommon.getSessionToken();
 var analysisData = null;
 var selectedCand = {};
 var checkedMap = {};
@@ -27,7 +27,11 @@ var pendingReanalyze = false;
 var pendingReanalyzeReset = false;
 var isInputCollapsed = false;
 var isExplicitClose = false;
-var pendingForceTargets = null;
+var forceModal = window.RetaApplyCommon.createForceModalController({
+  modalId: "forceModal",
+  bodyId: "forceModalBody",
+  confirmBtnId: "confirmForceBtn",
+});
 var suppressExpandClick = false;
 var dragScrollState = {
   container: null,
@@ -38,9 +42,7 @@ var dragScrollState = {
 };
 
 function showToast(msg, variant) {
-  var cls = variant;
-  if (variant === true) cls = "err";
-  if (!variant) cls = "ok";
+  var cls = variant || "ok";
   window.RetaApplyCommon.showToastElement("toast", msg, "toast " + cls);
 }
 
@@ -1185,39 +1187,27 @@ function applySingle(btn) {
 }
 
 function openForceModal(targets, redOps, nonRedCount, blockedRedCount) {
-  pendingForceTargets = targets;
-  var total = Object.keys(targets).length;
-  var bodyEl = document.getElementById("forceModalBody");
-  var confirmBtn = document.getElementById("confirmForceBtn");
-
-  bodyEl.innerHTML = window.RetaApplyCommon.buildForceModalHTML(
+  forceModal.open(
+    targets,
     redOps,
     nonRedCount,
     blockedRedCount,
     "You are about to force-apply",
   );
-  confirmBtn.textContent = "Force Apply (" + total + ")";
-  document.getElementById("forceModal").classList.remove("is-hidden");
 }
 
 function closeForceModal() {
-  pendingForceTargets = null;
-  var modal = document.getElementById("forceModal");
-  if (modal) {
-    modal.classList.add("is-hidden");
-  }
+  forceModal.close();
 }
 
 function onModalBackdropClick(event) {
-  if (event.target && event.target.id === "forceModal") {
-    closeForceModal();
-  }
+  forceModal.onBackdrop(event);
 }
 
 function confirmForceApply() {
-  if (!pendingForceTargets || isBusy) return;
-  var targets = pendingForceTargets;
-  closeForceModal();
+  if (isBusy) return;
+  var targets = forceModal.consumeTargets();
+  if (!targets) return;
   sendApply(targets, document.getElementById("applyTierBtn"), "Applying...");
 }
 
@@ -1287,13 +1277,22 @@ function sendApply(selected, triggerBtn, busyLabel) {
     body: JSON.stringify({ selected: selected, scope: "web" }),
   })
     .then(function (response) {
-      (response.applied_ids || []).forEach(function (id) {
-        appliedMap[id] = true;
-        delete checkedMap[id];
-      });
+      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        appliedMap,
+        response.applied_ids,
+        false,
+        checkedMap,
+      );
       analysisData = response.analysis;
       setBusy(false);
-      showToast("Applied " + response.applied_count + " change(s).", "ok");
+      if (response.warning) {
+        showToast(
+          "Applied " + response.applied_count + " change(s) with warning: " + response.warning,
+          "warn",
+        );
+      } else {
+        showToast("Applied " + response.applied_count + " change(s).", "ok");
+      }
     })
     .catch(function (err) {
       setBusy(false);
@@ -1311,14 +1310,12 @@ function undo() {
     body: JSON.stringify({ scope: "web" }),
   })
     .then(function (response) {
-      var undone = response.undone_ids || [];
-      if (undone.length > 0) {
-        undone.forEach(function (id) {
-          delete appliedMap[id];
-        });
-      } else {
-        appliedMap = {};
-      }
+      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        appliedMap,
+        response.undone_ids,
+        true,
+        null,
+      );
       analysisData = response.analysis;
       setBusy(false);
       showToast(
@@ -1342,10 +1339,12 @@ function redo() {
     body: JSON.stringify({ scope: "web" }),
   })
     .then(function (response) {
-      (response.redone_ids || []).forEach(function (id) {
-        appliedMap[id] = true;
-        delete checkedMap[id];
-      });
+      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        appliedMap,
+        response.redone_ids,
+        false,
+        checkedMap,
+      );
       analysisData = response.analysis;
       setBusy(false);
       showToast(

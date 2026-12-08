@@ -3,6 +3,7 @@ package apply
 import (
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -50,9 +51,12 @@ var (
 	deleteFileRE      = regexp.MustCompile(`(?i)^(?:#{1,6}\s+)?(?:\d+[.)]\s+|[-*•]\s+)?(?:\*\*|__)?(?:delete|remove|rm|sil|dosya(?:y[ıi])?\s+sil|l[öo]schen|entfernen|supprimer|eliminar|excluir|remover|удалить)(?:\s+file|\s+dosya|\s+datei|\s+fichier|\s+archivo|\s+arquivo|\s+файл)?(?:\*\*|__)?(?:\s*[:：]\s*|\s+)(?:\*\*|__)?` + "`?" + pathTokenPattern + "`?" + `(?:\*\*|__)?\s*$`)
 	scopeMentionRE    = regexp.MustCompile("`([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?)`")
 
-	searchMarkerRE = regexp.MustCompile(`^<{5,9}\s*SEARCH\s*$`)
-	divideMarkerRE = regexp.MustCompile(`^={5,9}\s*$`)
-	replaceEndRE   = regexp.MustCompile(`^>{5,9}\s*REPLACE\s*$`)
+	searchMarkerRE       = regexp.MustCompile(`^<{5,9}\s*SEARCH\s*$`)
+	divideMarkerRE       = regexp.MustCompile(`^={5,9}\s*$`)
+	replaceEndRE         = regexp.MustCompile(`^>{5,9}\s*REPLACE\s*$`)
+	commentFilePrefixRE  = regexp.MustCompile(`(?i)^(?:filepath|file|path|target|dosya\s+yolu|dosya|datei|fichier|archivo|arquivo|файл)\s*:\s*`)
+	numberedStepPrefixRE = regexp.MustCompile(`(?i)^(?:step|ad[ıi]m|schritt|[ée]tape|paso|passo|шаг)\s+\d+\s*[:.)-]+\s*`)
+	diffHunkCountsRE     = regexp.MustCompile(`^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@`)
 
 	elisionPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?m)^\s*(?://|#|--|/\*|\*)\s*\.{3}\s*(?:existing|rest|unchanged|remaining|more|omit|skipped|previous|other)\b`),
@@ -127,10 +131,7 @@ var extraKnownExts = map[string]bool{
 	".mm": true, ".jl": true, ".fish": true, ".zsh": true, ".mak": true,
 }
 
-var commentFilePrefixes = []string{
-	"file:", "filepath:", "path:", "target:",
-	"dosya:", "dosya yolu:", "datei:", "fichier:", "archivo:", "arquivo:", "файл:",
-}
+
 
 type pendingFindSpec struct {
 	fence      fencedBlock
@@ -818,9 +819,6 @@ func isStrongFilePath(tok string) bool {
 
 func extractFileFromCommentLine(body string) string {
 	lines := strings.SplitN(body, "\n", maxCommentProbeLines)
-	if len(lines) == 0 {
-		return ""
-	}
 	first := strings.TrimSpace(lines[0])
 	if strings.HasPrefix(first, "#!") {
 		return ""
@@ -833,13 +831,7 @@ func extractFileFromCommentLine(body string) string {
 		rest = strings.TrimSuffix(rest, "*/")
 		rest = strings.TrimSuffix(rest, "-->")
 		rest = strings.TrimSpace(rest)
-		lowerRest := normalizeLabelText(rest)
-		for _, tag := range commentFilePrefixes {
-			if strings.HasPrefix(lowerRest, tag) {
-				rest = strings.TrimSpace(rest[len(tag):])
-				break
-			}
-		}
+		rest = strings.TrimSpace(commentFilePrefixRE.ReplaceAllString(rest, ""))
 		if strings.HasPrefix(rest, "!") || strings.Contains(rest, "://") || strings.ContainsAny(rest, "=;()") {
 			return ""
 		}
@@ -949,15 +941,8 @@ func normalizeLabelText(s string) string {
 }
 
 func stripNumberedPrefix(s string) string {
-	for _, kw := range []string{"step ", "adım ", "adim ", "schritt ", "étape ", "etape ", "paso ", "passo ", "шаг "} {
-		if strings.HasPrefix(normalizeLabelText(s), kw) {
-			rest := strings.TrimSpace(s[len(kw):])
-			if idx := strings.IndexAny(rest, ":.)-"); idx > 0 && idx+1 < len(rest) {
-				if isAllDigits(strings.TrimSpace(rest[:idx])) {
-					return strings.TrimSpace(rest[idx+1:])
-				}
-			}
-		}
+	if loc := numberedStepPrefixRE.FindStringIndex(s); loc != nil && loc[1] < len(s) {
+		return strings.TrimSpace(s[loc[1]:])
 	}
 	if dotIdx := strings.IndexAny(s, ".)"); dotIdx > 0 && dotIdx+1 < len(s) {
 		if isAllDigits(s[:dotIdx]) && (s[dotIdx+1] == ' ' || s[dotIdx+1] == '\t') {
@@ -1557,7 +1542,8 @@ func parseUnifiedDiff(in diffParseInput) []ParsedOp {
 			continue
 		}
 		hunkStart := i
-		findBlock, replaceBlock, nextIdx := collectDiffHunk(lines, i+1)
+		oldRem, newRem, hasCounts := parseDiffHunkCounts(line)
+		findBlock, replaceBlock, nextIdx := collectDiffHunk(lines, i+1, oldRem, newRem, hasCounts)
 		i = nextIdx
 		if newPath == diffDevNull {
 			continue
@@ -1596,31 +1582,71 @@ func parseUnifiedDiff(in diffParseInput) []ParsedOp {
 	return ops
 }
 
-func collectDiffHunk(lines []string, startIdx int) (findBlock, replaceBlock string, nextIdx int) {
+func parseDiffHunkCounts(header string) (oldRem, newRem int, ok bool) {
+	m := diffHunkCountsRE.FindStringSubmatch(header)
+	if len(m) != 5 {
+		return 0, 0, false
+	}
+	oldRem = 1
+	if m[2] != "" {
+		v, err := strconv.Atoi(m[2])
+		if err != nil {
+			return 0, 0, false
+		}
+		oldRem = v
+	}
+	newRem = 1
+	if m[4] != "" {
+		v, err := strconv.Atoi(m[4])
+		if err != nil {
+			return 0, 0, false
+		}
+		newRem = v
+	}
+	return oldRem, newRem, true
+}
+
+func collectDiffHunk(lines []string, startIdx, oldRem, newRem int, hasCounts bool) (findBlock, replaceBlock string, nextIdx int) {
 	var findLines, replaceLines []string
 	idx := startIdx
 	for idx < len(lines) {
 		line := lines[idx]
 		if strings.HasPrefix(line, diffHunkPrefix) ||
-			strings.HasPrefix(line, diffOldFilePrefix) ||
-			strings.HasPrefix(line, diffNewFilePrefix) ||
 			strings.HasPrefix(line, "diff --git ") ||
 			strings.HasPrefix(line, "index ") {
+			break
+		}
+		if (!hasCounts || (oldRem <= 0 && newRem <= 0)) &&
+			(strings.HasPrefix(line, diffOldFilePrefix) || strings.HasPrefix(line, diffNewFilePrefix)) {
 			break
 		}
 		switch {
 		case strings.HasPrefix(line, "-"):
 			findLines = append(findLines, line[1:])
+			if hasCounts {
+				oldRem--
+			}
 		case strings.HasPrefix(line, "+"):
 			replaceLines = append(replaceLines, line[1:])
+			if hasCounts {
+				newRem--
+			}
 		case strings.HasPrefix(line, " "):
 			findLines = append(findLines, line[1:])
 			replaceLines = append(replaceLines, line[1:])
+			if hasCounts {
+				oldRem--
+				newRem--
+			}
 		case line == diffNoNewlineMeta:
 			// Ignore git no-newline marker.
 		default:
 			findLines = append(findLines, line)
 			replaceLines = append(replaceLines, line)
+			if hasCounts {
+				oldRem--
+				newRem--
+			}
 		}
 		idx++
 	}

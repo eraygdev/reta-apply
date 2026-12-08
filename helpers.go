@@ -2,6 +2,7 @@ package apply
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,6 +112,46 @@ func normalizeText(raw string) string {
 	return strings.ReplaceAll(cleaned, "\r\n", "\n")
 }
 
+type pathCheckRequest struct {
+	root             string
+	rawPath          string
+	shouldAllowAbs   bool
+	shouldAllowEqual bool
+}
+
+func warnf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "Warning: "+format+"\n", args...)
+}
+
+func infof(format string, args ...any) {
+	fmt.Printf(format+"\n", args...)
+}
+
+func readJSONFile(path string, dst any) (bool, error) {
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if len(bytes.TrimSpace(rawBytes)) == 0 {
+		return false, nil
+	}
+	if err := json.Unmarshal(rawBytes, dst); err != nil {
+		return true, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	return true, nil
+}
+
+func writePrivateJSON(path string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encoding %s: %w", filepath.Base(path), err)
+	}
+	return writePrivateFile(path, encoded)
+}
+
 func writeFileWithDir(path string, content []byte, perm os.FileMode) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
@@ -123,14 +164,41 @@ func writeFileWithDir(path string, content []byte, perm os.FileMode) error {
 	return nil
 }
 
-func writePrivateFile(path string, content []byte) error {
-	if err := writeFileWithDir(path, content, privateFilePerm); err != nil {
+func writeFileWithMode(path string, content []byte, mode os.FileMode) error {
+	if mode == 0 {
+		mode = defaultFilePerm
+	}
+	if err := writeFileWithDir(path, content, mode); err != nil {
 		return err
 	}
-	if err := os.Chmod(path, privateFilePerm); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		return fmt.Errorf("setting permissions on %s: %w", path, err)
 	}
 	return nil
+}
+
+func writePrivateFile(path string, content []byte) error {
+	return writeFileWithMode(path, content, privateFilePerm)
+}
+
+func resolvePathWithinRoot(req pathCheckRequest) (resolvedRoot, absPath, relPosix string, err error) {
+	resolvedRoot = resolveAbs(req.root)
+	candidate := filepath.Clean(req.rawPath)
+	if !req.shouldAllowAbs || !filepath.IsAbs(candidate) {
+		candidate = filepath.Clean(filepath.Join(resolvedRoot, candidate))
+	}
+	resolvedTarget, symErr := resolveExistingAncestor(candidate)
+	if symErr != nil {
+		return "", "", "", fmt.Errorf("resolving path '%s': %w", req.rawPath, symErr)
+	}
+	if !isWithinDir(resolvedRoot, resolvedTarget, req.shouldAllowEqual) {
+		return "", "", "", fmt.Errorf("path '%s' escapes project root", req.rawPath)
+	}
+	relPath, relErr := filepath.Rel(resolvedRoot, resolvedTarget)
+	if relErr != nil {
+		return "", "", "", fmt.Errorf("computing relative path for %s: %w", resolvedTarget, relErr)
+	}
+	return resolvedRoot, resolvedTarget, filepath.ToSlash(relPath), nil
 }
 
 func homeDir() (string, error) {
@@ -168,9 +236,12 @@ func isWithinDir(parent, child string, shouldAllowEqual bool) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+const maxSymlinkHops = 40
+
 func resolveExistingAncestor(absPath string) (string, error) {
 	cur := absPath
 	var tail []string
+	hops := 0
 	for {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
@@ -182,9 +253,28 @@ func resolveExistingAncestor(absPath string) (string, error) {
 		if !os.IsNotExist(err) {
 			return "", err
 		}
+		// Resolve dangling symlink targets before root check.
+		if info, lErr := os.Lstat(cur); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("too many levels of symbolic links")
+			}
+			target, readErr := os.Readlink(cur)
+			if readErr != nil {
+				return "", readErr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return absPath, nil
+			for i := len(tail) - 1; i >= 0; i-- {
+				cur = filepath.Join(cur, tail[i])
+			}
+			return cur, nil
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent

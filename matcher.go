@@ -27,6 +27,7 @@ const (
 	minBigramLen           = 2
 	diffContextLines       = 2
 	maxIndentSampleLines   = 200
+	maxLCSMatrixCells      = 250000
 )
 
 type matchedCandidatesInput struct {
@@ -354,11 +355,50 @@ func hasInsertedLinesAfter(req matchRequest, cand MatchCandidate, dedentedRep []
 func BuildUnifiedDiff(oldText, newText string, startLine int) []DiffLine {
 	oldLines := splitDiffLines(oldText)
 	newLines := splitDiffLines(newText)
-	dp := computeLCSMatrix(oldLines, newLines)
 
-	var diff []DiffLine
+	prefixLen := 0
+	for prefixLen < len(oldLines) && prefixLen < len(newLines) && oldLines[prefixLen] == newLines[prefixLen] {
+		prefixLen++
+	}
+	suffixLen := 0
+	for suffixLen < len(oldLines)-prefixLen && suffixLen < len(newLines)-prefixLen &&
+		oldLines[len(oldLines)-1-suffixLen] == newLines[len(newLines)-1-suffixLen] {
+		suffixLen++
+	}
+
+	diff := make([]DiffLine, 0, len(oldLines)+len(newLines))
+	for i := 0; i < prefixLen; i++ {
+		ln := startLine + i
+		diff = append(diff, DiffLine{Type: DiffEqual, OldLine: ln, NewLine: ln, Text: oldLines[i]})
+	}
+
+	midOld := oldLines[prefixLen : len(oldLines)-suffixLen]
+	midNew := newLines[prefixLen : len(newLines)-suffixLen]
+	midOldStart := startLine + prefixLen
+	midNewStart := startLine + prefixLen
+	if len(midOld)*len(midNew) <= maxLCSMatrixCells {
+		diff = appendMatrixDiff(diff, midOld, midNew, midOldStart, midNewStart)
+	} else {
+		diff = appendHirschbergDiff(diff, midOld, midNew, midOldStart, midNewStart)
+	}
+
+	oldSuffixStart := startLine + len(oldLines) - suffixLen
+	newSuffixStart := startLine + len(newLines) - suffixLen
+	for i := 0; i < suffixLen; i++ {
+		diff = append(diff, DiffLine{
+			Type:    DiffEqual,
+			OldLine: oldSuffixStart + i,
+			NewLine: newSuffixStart + i,
+			Text:    oldLines[len(oldLines)-suffixLen+i],
+		})
+	}
+	return diff
+}
+
+func appendMatrixDiff(diff []DiffLine, oldLines, newLines []string, oldStart, newStart int) []DiffLine {
+	dp := computeLCSMatrix(oldLines, newLines)
 	i, j := 0, 0
-	oldLineNo, newLineNo := startLine, startLine
+	oldLineNo, newLineNo := oldStart, newStart
 	for i < len(oldLines) && j < len(newLines) {
 		if oldLines[i] == newLines[j] {
 			diff = append(diff, DiffLine{Type: DiffEqual, OldLine: oldLineNo, NewLine: newLineNo, Text: oldLines[i]})
@@ -387,6 +427,96 @@ func BuildUnifiedDiff(oldText, newText string, startLine int) []DiffLine {
 		newLineNo++
 	}
 	return diff
+}
+
+func lcsScoreForward(a, b []string) []int {
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for _, lineA := range a {
+		cur[0] = 0
+		for j := 1; j <= len(b); j++ {
+			if lineA == b[j-1] {
+				cur[j] = prev[j-1] + 1
+			} else {
+				cur[j] = maxInt(prev[j], cur[j-1])
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return prev
+}
+
+func lcsScoreBackward(a, b []string) []int {
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for i := len(a) - 1; i >= 0; i-- {
+		for j := len(b) - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				cur[j] = prev[j+1] + 1
+			} else {
+				cur[j] = maxInt(prev[j], cur[j+1])
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return prev
+}
+
+func appendHirschbergDiff(diff []DiffLine, a, b []string, oldStart, newStart int) []DiffLine {
+	if len(a) == 0 {
+		for j, line := range b {
+			diff = append(diff, DiffLine{Type: DiffAdd, NewLine: newStart + j, Text: line})
+		}
+		return diff
+	}
+	if len(b) == 0 {
+		for i, line := range a {
+			diff = append(diff, DiffLine{Type: DiffDelete, OldLine: oldStart + i, Text: line})
+		}
+		return diff
+	}
+	if len(a)*len(b) <= maxLCSMatrixCells {
+		return appendMatrixDiff(diff, a, b, oldStart, newStart)
+	}
+	if len(a) == 1 {
+		matchIdx := -1
+		for j, line := range b {
+			if line == a[0] {
+				matchIdx = j
+				break
+			}
+		}
+		if matchIdx < 0 {
+			diff = append(diff, DiffLine{Type: DiffDelete, OldLine: oldStart, Text: a[0]})
+			for j, line := range b {
+				diff = append(diff, DiffLine{Type: DiffAdd, NewLine: newStart + j, Text: line})
+			}
+			return diff
+		}
+		for j := 0; j < matchIdx; j++ {
+			diff = append(diff, DiffLine{Type: DiffAdd, NewLine: newStart + j, Text: b[j]})
+		}
+		diff = append(diff, DiffLine{Type: DiffEqual, OldLine: oldStart, NewLine: newStart + matchIdx, Text: a[0]})
+		for j := matchIdx + 1; j < len(b); j++ {
+			diff = append(diff, DiffLine{Type: DiffAdd, NewLine: newStart + j, Text: b[j]})
+		}
+		return diff
+	}
+
+	mid := len(a) / 2
+	top := lcsScoreForward(a[:mid], b)
+	bot := lcsScoreBackward(a[mid:], b)
+	splitJ := 0
+	bestSum := -1
+	for j := 0; j <= len(b); j++ {
+		if sum := top[j] + bot[j]; sum > bestSum {
+			bestSum = sum
+			splitJ = j
+		}
+	}
+
+	diff = appendHirschbergDiff(diff, a[:mid], b[:splitJ], oldStart, newStart)
+	return appendHirschbergDiff(diff, a[mid:], b[splitJ:], oldStart+mid, newStart+splitJ)
 }
 
 func splitDiffLines(text string) []string {
@@ -1172,8 +1302,7 @@ func lineSequenceSimilarity(first, second []string) int {
 	}
 	a := filterNonEmptyLines(first)
 	b := filterNonEmptyLines(second)
-	dp := computeStringSliceLCS(a, b)
-	lcsLines := dp[len(a)][len(b)]
+	lcsLines := computeStringSliceLCSLength(a, b)
 	lineRatio := float64(2*lcsLines) / float64(len(a)+len(b))
 	charScore := charBigramSimilarity(strings.Join(a, "\n"), strings.Join(b, "\n"))
 
@@ -1181,24 +1310,21 @@ func lineSequenceSimilarity(first, second []string) int {
 	return minInt(combined, maxFuzzyScore)
 }
 
-func computeStringSliceLCS(first, second []string) [][]int {
-	rowCount, colCount := len(first), len(second)
-	dp := make([][]int, rowCount+1)
-	for i := range dp {
-		dp[i] = make([]int, colCount+1)
-	}
-	for i := 1; i <= rowCount; i++ {
-		for j := 1; j <= colCount; j++ {
+func computeStringSliceLCSLength(first, second []string) int {
+	prev := make([]int, len(second)+1)
+	cur := make([]int, len(second)+1)
+	for i := 1; i <= len(first); i++ {
+		cur[0] = 0
+		for j := 1; j <= len(second); j++ {
 			if first[i-1] == second[j-1] {
-				dp[i][j] = dp[i-1][j-1] + 1
-			} else if dp[i-1][j] >= dp[i][j-1] {
-				dp[i][j] = dp[i-1][j]
+				cur[j] = prev[j-1] + 1
 			} else {
-				dp[i][j] = dp[i][j-1]
+				cur[j] = maxInt(prev[j], cur[j-1])
 			}
 		}
+		prev, cur = cur, prev
 	}
-	return dp
+	return prev[len(second)]
 }
 
 func charBigramSimilarity(first, second string) float64 {
@@ -1295,6 +1421,16 @@ func normalizeSpansForFuzzy(spans []lineSpan) []string {
 	return out
 }
 
+func canMeetFuzzyMinBound(winNonEmpty, findNonEmpty, winChars, findChars int) bool {
+	if winNonEmpty == 0 || findNonEmpty == 0 || winChars == 0 || findChars == 0 {
+		return false
+	}
+	maxLineRatio := float64(2*minInt(winNonEmpty, findNonEmpty)) / float64(winNonEmpty+findNonEmpty)
+	maxCharRatio := float64(2*minInt(winChars, findChars)) / float64(winChars+findChars)
+	bound := int(((maxLineRatio*lineSimWeight + maxCharRatio*charSimWeight) * scorePercentScale) + roundHalfOffset)
+	return bound >= minFuzzyScore
+}
+
 func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	targetScope := q.scopeHint
 	if dotIdx := strings.LastIndexByte(targetScope, '.'); dotIdx >= 0 && dotIdx+1 < len(targetScope) {
@@ -1304,6 +1440,24 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	hasLeadingBlank := len(q.normFind) > 0 && q.normFind[0] == ""
 	hasTrailingBlank := len(q.normFind) > 0 && q.normFind[len(q.normFind)-1] == ""
 
+	nonEmptyFind := filterNonEmptyLines(q.normFind)
+	findCount := len(nonEmptyFind)
+	findChars := maxInt(0, findCount-1)
+	for _, ln := range nonEmptyFind {
+		findChars += len(ln)
+	}
+
+	prefixNonEmpty := make([]int, len(q.normFile)+1)
+	prefixChars := make([]int, len(q.normFile)+1)
+	for i, ln := range q.normFile {
+		prefixNonEmpty[i+1] = prefixNonEmpty[i]
+		prefixChars[i+1] = prefixChars[i]
+		if ln != "" {
+			prefixNonEmpty[i+1]++
+			prefixChars[i+1] += len(ln)
+		}
+	}
+
 	var scored []fuzzyWindow
 	bestScore := 0
 	for winLen := q.minWin; winLen <= q.maxWin; winLen++ {
@@ -1312,6 +1466,11 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 				continue
 			}
 			if !hasTrailingBlank && q.normFile[i+winLen-1] == "" {
+				continue
+			}
+			winNonEmpty := prefixNonEmpty[i+winLen] - prefixNonEmpty[i]
+			winChars := (prefixChars[i+winLen] - prefixChars[i]) + maxInt(0, winNonEmpty-1)
+			if !canMeetFuzzyMinBound(winNonEmpty, findCount, winChars, findChars) {
 				continue
 			}
 			score := lineSequenceSimilarity(q.normFile[i:i+winLen], q.normFind)

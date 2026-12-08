@@ -9,7 +9,7 @@ var HUD_DIMENSIONS = {
   lg: { width: 580, height: 300 },
 };
 
-var token = new URLSearchParams(window.location.search).get("token");
+var token = window.RetaApplyCommon.getSessionToken();
 var hudAnalysis = null;
 var hudTiers = { green: true, yellow: false, red: false };
 var hudAppliedMap = {};
@@ -18,14 +18,17 @@ var hudGeneration = 0;
 var hudTimerGen = 0;
 var hudPollTimer = null;
 var hudBusy = false;
-var pendingForceTargets = null;
+var hudForceModal = window.RetaApplyCommon.createForceModalController({
+  modalId: "hudForceModal",
+  bodyId: "hudForceBody",
+  confirmBtnId: "hudConfirmForceBtn",
+});
 var autoDismissTimer = null;
 var autoDismissInterval = null;
 var autoDismissDeadline = 0;
 var isAutoDismissCanceled = false;
 var isDismissed = false;
 var isSuperseded = false;
-var hudOpenedAt = 0;
 
 function hudFetch(url, opts) {
   return window.RetaApplyCommon.fetchJSON(token, url, opts);
@@ -290,36 +293,27 @@ function onHUDProjectChange(sel) {
 }
 
 function openHUDForceModal(targets, redOps, nonRedCount, blockedRedCount) {
-  pendingForceTargets = targets;
-  var total = Object.keys(targets).length;
-  var bodyEl = document.getElementById("hudForceBody");
-  var confirmBtn = document.getElementById("hudConfirmForceBtn");
-
-  bodyEl.innerHTML = window.RetaApplyCommon.buildForceModalHTML(
+  hudForceModal.open(
+    targets,
     redOps,
     nonRedCount,
     blockedRedCount,
     "Force-apply",
   );
-  confirmBtn.textContent = "Force Apply (" + total + ")";
-  document.getElementById("hudForceModal").classList.remove("is-hidden");
 }
 
 function closeHUDForceModal() {
-  pendingForceTargets = null;
-  document.getElementById("hudForceModal").classList.add("is-hidden");
+  hudForceModal.close();
 }
 
 function onHUDModalBackdrop(event) {
-  if (event.target && event.target.id === "hudForceModal") {
-    closeHUDForceModal();
-  }
+  hudForceModal.onBackdrop(event);
 }
 
 function confirmHUDForceApply() {
-  if (!pendingForceTargets || hudBusy) return;
-  var targets = pendingForceTargets;
-  closeHUDForceModal();
+  if (hudBusy) return;
+  var targets = hudForceModal.consumeTargets();
+  if (!targets) return;
   executeHUDApply(targets);
 }
 
@@ -363,13 +357,23 @@ function executeHUDApply(selected) {
     body: JSON.stringify({ selected: selected, scope: "hud" }),
   })
     .then(function (response) {
-      (response.applied_ids || []).forEach(function (id) {
-        hudAppliedMap[id] = true;
-      });
+      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        hudAppliedMap,
+        response.applied_ids,
+        false,
+        null,
+      );
       hudAnalysis = response.analysis;
       hudBusy = false;
       renderHUD();
-      showHUDToast("Applied " + response.applied_count + " change(s).", "ok");
+      if (response.warning) {
+        showHUDToast(
+          "Applied " + response.applied_count + " change(s) with warning: " + response.warning,
+          "warn",
+        );
+      } else {
+        showHUDToast("Applied " + response.applied_count + " change(s).", "ok");
+      }
     })
     .catch(function (err) {
       hudBusy = false;
@@ -388,14 +392,12 @@ function undoHUD() {
     body: JSON.stringify({ scope: "hud" }),
   })
     .then(function (response) {
-      var undone = response.undone_ids || [];
-      if (undone.length > 0) {
-        undone.forEach(function (id) {
-          delete hudAppliedMap[id];
-        });
-      } else {
-        hudAppliedMap = {};
-      }
+      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        hudAppliedMap,
+        response.undone_ids,
+        true,
+        null,
+      );
       hudAnalysis = response.analysis;
       hudBusy = false;
       renderHUD();
@@ -418,9 +420,12 @@ function redoHUD() {
     body: JSON.stringify({ scope: "hud" }),
   })
     .then(function (response) {
-      (response.redone_ids || []).forEach(function (id) {
-        hudAppliedMap[id] = true;
-      });
+      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
+        hudAppliedMap,
+        response.redone_ids,
+        false,
+        null,
+      );
       hudAnalysis = response.analysis;
       hudBusy = false;
       renderHUD();
@@ -507,8 +512,7 @@ function cancelAutoDismiss() {
 function resetAutoDismissTimer() {
   stopCountdownTimers();
   isAutoDismissCanceled = false;
-  hudOpenedAt = Date.now();
-  autoDismissDeadline = hudOpenedAt + HUD_AUTO_DISMISS_MS;
+  autoDismissDeadline = Date.now() + HUD_AUTO_DISMISS_MS;
   updateCountdownUI(HUD_AUTO_DISMISS_MS);
 
   autoDismissInterval = setInterval(function () {
@@ -520,10 +524,6 @@ function resetAutoDismissTimer() {
     updateCountdownUI(0);
     dismissHUD();
   }, HUD_AUTO_DISMISS_MS);
-}
-
-function startAutoDismissTimer() {
-  resetAutoDismissTimer();
 }
 
 function onHUDInteraction() {
@@ -562,7 +562,7 @@ window.addEventListener("pagehide", function () {
 });
 
 window.addEventListener("DOMContentLoaded", function () {
-  startAutoDismissTimer();
+  resetAutoDismissTimer();
   loadHUDState(true);
   hudPollTimer = setInterval(function () {
     loadHUDState(false);

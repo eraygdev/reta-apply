@@ -7,6 +7,10 @@
       .replace(/"/g, "&quot;");
   }
 
+  function getSessionToken() {
+    return new URLSearchParams(window.location.search).get("token");
+  }
+
   function fetchJSON(token, url, opts) {
     opts = opts || {};
     opts.headers = opts.headers || {};
@@ -16,7 +20,14 @@
       function (res) {
         if (!res.ok) {
           return res.text().then(function (txt) {
-            throw new Error(txt || "HTTP " + res.status);
+            var msg = txt || "HTTP " + res.status;
+            try {
+              var parsed = JSON.parse(txt);
+              if (parsed && parsed.error) {
+                msg = parsed.error;
+              }
+            } catch (e) {}
+            throw new Error(msg);
           });
         }
         return res.json();
@@ -116,6 +127,70 @@
     }
   }
 
+  function applyHistoryDelta(appliedMap, ids, isUndo, checkedMap) {
+    var list = ids || [];
+    if (isUndo) {
+      if (list.length === 0) {
+        return {};
+      }
+      list.forEach(function (id) {
+        delete appliedMap[id];
+      });
+      return appliedMap;
+    }
+    list.forEach(function (id) {
+      appliedMap[id] = true;
+      if (checkedMap) {
+        delete checkedMap[id];
+      }
+    });
+    return appliedMap;
+  }
+
+  function createForceModalController(cfg) {
+    var pendingTargets = null;
+    return {
+      open: function (targets, redOps, nonRedCount, blockedRedCount, leadText) {
+        pendingTargets = targets;
+        var total = Object.keys(targets).length;
+        var bodyEl = document.getElementById(cfg.bodyId);
+        var confirmBtn = document.getElementById(cfg.confirmBtnId);
+        var modal = document.getElementById(cfg.modalId);
+        if (bodyEl) {
+          bodyEl.innerHTML = buildForceModalHTML(
+            redOps,
+            nonRedCount,
+            blockedRedCount,
+            leadText,
+          );
+        }
+        if (confirmBtn) {
+          confirmBtn.textContent = "Force Apply (" + total + ")";
+        }
+        if (modal) {
+          modal.classList.remove("is-hidden");
+        }
+      },
+      close: function () {
+        pendingTargets = null;
+        var modal = document.getElementById(cfg.modalId);
+        if (modal) {
+          modal.classList.add("is-hidden");
+        }
+      },
+      onBackdrop: function (event) {
+        if (event.target && event.target.id === cfg.modalId) {
+          this.close();
+        }
+      },
+      consumeTargets: function () {
+        var targets = pendingTargets;
+        this.close();
+        return targets;
+      },
+    };
+  }
+
   function showToastElement(elId, msg, cls) {
     var el = document.getElementById(elId);
     if (!el) return;
@@ -124,11 +199,14 @@
   }
 
   global.RetaApplyCommon = {
+    getSessionToken: getSessionToken,
     escapeHtml: escapeHtml,
     fetchJSON: fetchJSON,
     collectTierApplyPlan: collectTierApplyPlan,
     buildForceModalHTML: buildForceModalHTML,
     syncTierButton: syncTierButton,
+    applyHistoryDelta: applyHistoryDelta,
+    createForceModalController: createForceModalController,
     showToastElement: showToastElement,
   };
 })(window);

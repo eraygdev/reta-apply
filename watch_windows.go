@@ -4,6 +4,7 @@ package apply
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,64 @@ func terminateWatchPID(pid int) error {
 	return windows.TerminateProcess(h, 0)
 }
 
+func isWatchProcessAlive(pid int) bool {
+	return isWindowsPIDAlive(pid)
+}
+
+func openLockHandle(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), defaultDirPerm); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, privateFilePerm)
+}
+
+func tryAcquireFileLock(path string) (*os.File, bool, error) {
+	f, err := openLockHandle(path)
+	if err != nil {
+		return nil, false, err
+	}
+	var ov windows.Overlapped
+	lockErr := windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, &ov,
+	)
+	if lockErr == nil {
+		return f, true, nil
+	}
+	_ = f.Close()
+	if errors.Is(lockErr, windows.ERROR_LOCK_VIOLATION) {
+		return nil, false, nil
+	}
+	return nil, false, lockErr
+}
+
+func acquireBlockingFileLock(path string) (*os.File, error) {
+	f, err := openLockHandle(path)
+	if err != nil {
+		return nil, err
+	}
+	var ov windows.Overlapped
+	if lockErr := windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK,
+		0, 1, 0, &ov,
+	); lockErr != nil {
+		_ = f.Close()
+		return nil, lockErr
+	}
+	return f, nil
+}
+
+func releaseFileLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	var ov windows.Overlapped
+	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ov)
+	_ = f.Close()
+}
+
 const (
 	wmDestroy            = 0x0002
 	wmClose              = 0x0010
@@ -58,6 +117,8 @@ var (
 	procDestroyWindow            = winUser32.NewProc("DestroyWindow")
 	procDefWindowProcW           = winUser32.NewProc("DefWindowProcW")
 	procGetMessageW              = winUser32.NewProc("GetMessageW")
+	procTranslateMessage         = winUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = winUser32.NewProc("DispatchMessageW")
 	procPostMessageW             = winUser32.NewProc("PostMessageW")
 	procPostQuitMessage          = winUser32.NewProc("PostQuitMessage")
 	procAddClipboardFormatLst    = winUser32.NewProc("AddClipboardFormatListener")
@@ -219,6 +280,7 @@ func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) e
 		if loopErr != nil {
 			return runFallbackClipboardTicker(ctx, onEvent)
 		}
+		return nil
 	case <-ctx.Done():
 		return nil
 	}
@@ -333,6 +395,8 @@ func runClipboardMessageLoop(notifyCh chan<- struct{}, hwndCh chan<- uintptr, er
 		if int32(ret) <= 0 {
 			break
 		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 	errCh <- nil
 }

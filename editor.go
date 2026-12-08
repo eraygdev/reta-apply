@@ -3,7 +3,6 @@ package apply
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -18,7 +17,6 @@ import (
 const (
 	editorStatusTimeout = 2 * time.Second
 	editorExecTimeout   = 5 * time.Second
-	editorCode          = "code"
 	editorCodeInsiders  = "code-insiders"
 	editorCursor        = "cursor"
 	editorZed           = "zed"
@@ -68,28 +66,19 @@ func openFileInEditor(root, rawPath string, line int) (openEditorOutcome, error)
 }
 
 func openFileInEditorWithDeps(deps Deps, root, rawPath string, line int) (openEditorOutcome, error) {
-	resolvedRoot := resolveAbs(root)
 	cleanInput := filepath.Clean(strings.TrimSpace(rawPath))
-	if cleanInput == "" || cleanInput == "." {
+	if cleanInput == "." {
 		return openEditorOutcome{Warning: "Target file path is empty."}, nil
 	}
-	if !filepath.IsAbs(cleanInput) {
-		cleanInput = filepath.Join(resolvedRoot, cleanInput)
-	}
-
-	resolvedTarget, err := resolveExistingAncestor(cleanInput)
+	resolvedRoot, resolvedTarget, relPosix, err := resolvePathWithinRoot(pathCheckRequest{
+		root:             root,
+		rawPath:          cleanInput,
+		shouldAllowAbs:   true,
+		shouldAllowEqual: true,
+	})
 	if err != nil {
-		return openEditorOutcome{}, fmt.Errorf("resolving path: %w", err)
+		return openEditorOutcome{}, err
 	}
-	if !isWithinDir(resolvedRoot, resolvedTarget, true) {
-		return openEditorOutcome{}, fmt.Errorf("path escapes project root")
-	}
-
-	rel, relErr := filepath.Rel(resolvedRoot, resolvedTarget)
-	if relErr != nil {
-		return openEditorOutcome{}, fmt.Errorf("computing relative path for %s: %w", resolvedTarget, relErr)
-	}
-	relPosix := filepath.ToSlash(rel)
 	if _, statErr := os.Stat(resolvedTarget); statErr != nil {
 		return openEditorOutcome{
 			Warning: fmt.Sprintf("File does not exist on disk yet: %s", relPosix),
@@ -186,7 +175,7 @@ func runEditorGoto(req editorGotoRequest) error {
 
 func editorDisplayName(editor string) string {
 	switch strings.ToLower(filepath.Base(editor)) {
-	case editorCode, editorCodeInsiders:
+	case DefaultEditor, editorCodeInsiders:
 		return "VS Code"
 	case editorCursor:
 		return "Cursor"
@@ -199,7 +188,7 @@ func editorDisplayName(editor string) string {
 
 func isVSCodeLike(editor string) bool {
 	switch strings.ToLower(filepath.Base(editor)) {
-	case editorCode, editorCodeInsiders, editorCursor:
+	case DefaultEditor, editorCodeInsiders, editorCursor:
 		return true
 	default:
 		return false
@@ -214,7 +203,7 @@ func isEditorRunning(editor string) bool {
 	case "darwin":
 		pattern := base
 		switch base {
-		case editorCode, editorCodeInsiders:
+		case DefaultEditor, editorCodeInsiders:
 			pattern = "Visual Studio Code"
 		case editorCursor:
 			pattern = "Cursor"
@@ -225,7 +214,7 @@ func isEditorRunning(editor string) bool {
 	case "windows":
 		exeName := base + ".exe"
 		switch base {
-		case editorCode, editorCodeInsiders:
+		case DefaultEditor, editorCodeInsiders:
 			exeName = "Code.exe"
 		case editorCursor:
 			exeName = "Cursor.exe"
@@ -275,8 +264,8 @@ func matchesLinuxEditor(base, comm, cmdline string) bool {
 		return true
 	}
 	switch base {
-	case editorCode, editorCodeInsiders:
-		return comm == editorCode || comm == editorCodeInsiders ||
+	case DefaultEditor, editorCodeInsiders:
+		return comm == DefaultEditor || comm == editorCodeInsiders ||
 			strings.Contains(cmdline, "/share/code/") || strings.Contains(cmdline, "vscode")
 	case editorCursor:
 		return strings.Contains(cmdline, "/cursor/") || strings.Contains(cmdline, "cursor.appimage")
@@ -319,20 +308,21 @@ func checkVSCodeWorkspace(editorBin, editor, resolvedRoot string) (workspaceStat
 	return stateUnknown, len(windowLines)
 }
 
-func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count int) {
+func readVSCodeStorage(editor string) (vscodeStorage, bool) {
 	cfgPath := vscodeStoragePath(editor)
 	if cfgPath == "" {
-		return false, 0
-	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return false, 0
+		return vscodeStorage{}, false
 	}
 	var st vscodeStorage
-	if err := json.Unmarshal(raw, &st); err != nil {
+	ok, err := readJSONFile(cfgPath, &st)
+	return st, err == nil && ok
+}
+
+func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count int) {
+	st, ok := readVSCodeStorage(editor)
+	if !ok {
 		return false, 0
 	}
-
 	opened := st.WindowsState.OpenedWindows
 	for _, win := range opened {
 		candidates := []string{win.Folder, win.FolderURI.FSPath, win.FolderURI.Path, win.WorkspaceIdentifier.ConfigPath}
@@ -344,8 +334,7 @@ func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count 
 			if folderPath == "" {
 				continue
 			}
-			folderAbs := resolveAbs(folderPath)
-			if isWithinDir(folderAbs, resolvedRoot, true) {
+			if isWithinDir(resolveAbs(folderPath), resolvedRoot, true) {
 				return true, len(opened)
 			}
 		}
@@ -355,17 +344,9 @@ func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count 
 
 func openVSCodeWorkspaceDirs() []string {
 	var dirs []string
-	for _, ed := range []string{editorCode, editorCodeInsiders, editorCursor} {
-		cfgPath := vscodeStoragePath(ed)
-		if cfgPath == "" {
-			continue
-		}
-		raw, err := os.ReadFile(cfgPath)
-		if err != nil {
-			continue
-		}
-		var st vscodeStorage
-		if err := json.Unmarshal(raw, &st); err != nil {
+	for _, ed := range []string{DefaultEditor, editorCodeInsiders, editorCursor} {
+		st, ok := readVSCodeStorage(ed)
+		if !ok {
 			continue
 		}
 		for _, win := range st.WindowsState.OpenedWindows {

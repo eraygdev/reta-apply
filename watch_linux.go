@@ -106,6 +106,22 @@ func launchSafariHUD(hudWindowConfig) bool {
 	return false
 }
 
+const x11TimestampTimeout = 250 * time.Millisecond
+
+func x11ClipboardTimestamp(ctx context.Context, xclipBin string) (string, bool) {
+	if xclipBin == "" {
+		return "", false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, x11TimestampTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(callCtx, xclipBin, "-selection", "clipboard", "-o", "-t", "TIMESTAMP").Output()
+	if err != nil {
+		return "", false
+	}
+	ts := strings.TrimSpace(string(out))
+	return ts, ts != ""
+}
+
 func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) error {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if wlPaste, err := exec.LookPath("wl-paste"); err == nil {
@@ -114,6 +130,9 @@ func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) e
 			}
 		}
 	}
+
+	xclipBin, _ := exec.LookPath("xclip")
+	lastTS := ""
 
 	ticker := time.NewTicker(clipboardPollInterval)
 	defer ticker.Stop()
@@ -125,6 +144,18 @@ func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) e
 			// Skip polling without open terminals.
 			if len(findOpenTerminalDirs("")) == 0 {
 				continue
+			}
+			if ts, ok := x11ClipboardTimestamp(ctx, xclipBin); ok {
+				if lastTS == "" {
+					lastTS = ts
+					onEvent(false)
+					continue
+				}
+				if ts != lastTS {
+					lastTS = ts
+					onEvent(true)
+					continue
+				}
 			}
 			onEvent(false)
 		}

@@ -102,6 +102,7 @@ type AnalyzedOp struct {
 	Find        string           `json:"find"`
 	Replace     string           `json:"replace"`
 	RawMarkdown string           `json:"raw_markdown,omitempty"`
+	ScopeHint   string           `json:"scope_hint,omitempty"`
 	HasElision  bool             `json:"has_elision"`
 	Blocked     bool             `json:"blocked"`
 	CanApply    bool             `json:"can_apply"`
