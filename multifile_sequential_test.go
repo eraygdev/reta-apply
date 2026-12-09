@@ -321,3 +321,59 @@ func TestTierClassificationSafeguardsAndMatching(t *testing.T) {
 		assertContains(t, got, "\t// first\n\t// second\n\tprintln(1)")
 	})
 }
+
+func TestParseMarkdownMakefileFenceLanguage(t *testing.T) {
+	tests := []struct {
+		name         string
+		markdown     string
+		wantFilePath string
+		wantLang     string
+	}{
+		{
+			name: "makefile header with lowercase fence language",
+			markdown: "Makefile\n" +
+				"Bul:\n```makefile\nTEST_CMD = old\n```\n" +
+				"Değiştir:\n```makefile\nTEST_CMD = new\n```\n",
+			wantFilePath: "Makefile",
+			wantLang:     "makefile",
+		},
+		{
+			name: "nested makefile heading with lowercase fence language",
+			markdown: "### `build/Makefile`\n" +
+				"Bul:\n```makefile\nall:\n\techo old\n```\n" +
+				"Değiştir:\n```makefile\nall:\n\techo new\n```\n",
+			wantFilePath: "build/Makefile",
+			wantLang:     "makefile",
+		},
+		{
+			name: "language followed by explicit Makefile token",
+			markdown: "Bul:\n```makefile Makefile\nTEST_CMD = old\n```\n" +
+				"Değiştir:\n```makefile Makefile\nTEST_CMD = new\n```\n",
+			wantFilePath: "Makefile",
+			wantLang:     "makefile",
+		},
+		{
+			name: "justfile header with lowercase fence language",
+			markdown: "Justfile\n" +
+				"Bul:\n```justfile\ntest:\n\tgo test ./...\n```\n" +
+				"Değiştir:\n```justfile\ntest:\n\tgo test -v ./...\n```\n",
+			wantFilePath: "Justfile",
+			wantLang:     "makefile",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := ParseMarkdown(tc.markdown)
+			if len(ops) != 1 {
+				t.Fatalf("got %d ops, want 1", len(ops))
+			}
+			if ops[0].FilePath != tc.wantFilePath {
+				t.Fatalf("FilePath = %q, want %q", ops[0].FilePath, tc.wantFilePath)
+			}
+			if ops[0].Language != tc.wantLang {
+				t.Fatalf("Language = %q, want %q", ops[0].Language, tc.wantLang)
+			}
+		})
+	}
+}

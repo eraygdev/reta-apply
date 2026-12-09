@@ -109,6 +109,11 @@ var knownExtensionlessFiles = map[string]bool{
 	"CHANGELOG": true, "NOTICE": true, "COPYING": true, "AUTHORS": true,
 }
 
+var fenceLanguageTokens = map[string]bool{
+	"makefile": true,
+	"justfile": true,
+}
+
 var knownDotfiles = map[string]bool{
 	".env": true, ".gitignore": true, ".dockerignore": true, ".exportignore": true,
 	".editorconfig": true, ".prettierrc": true, ".eslintrc": true, ".npmrc": true,
@@ -751,7 +756,7 @@ func parseFenceInfo(info string) (lang, fileHint string) {
 		parts := strings.SplitN(first, ":", 2)
 		return strings.TrimSpace(parts[0]), cleanCandidatePath(parts[1])
 	}
-	if looksLikePath(first) {
+	if !fenceLanguageTokens[first] && looksLikePath(first) {
 		return "", cleanCandidatePath(first)
 	}
 	lang = first
