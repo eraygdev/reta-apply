@@ -146,9 +146,10 @@ func (wc *watchCoordinator) ensureServerRunning() (int, error) {
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	srv := &http.Server{
-		Handler:      newServerMux(wc.state),
-		ReadTimeout:  serverReadTimeout,
-		WriteTimeout: serverWriteTimeout,
+		Handler:           newServerMux(wc.state),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
 	}
 	wc.srv = srv
 	wc.port = port

@@ -1699,6 +1699,15 @@ func restoreStepSnapshots(in restoreStepInput) (int, error) {
 	return restoredCount, nil
 }
 
+func findStepIndex(steps []string, stepID string) int {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i] == stepID {
+			return i
+		}
+	}
+	return -1
+}
+
 func moveTopStepInScope(scope, stepID string, shouldMoveToRedo bool, deps Deps) error {
 	scopeDir, err := scopeDirPath(scope, deps)
 	if err != nil {
@@ -1709,19 +1718,21 @@ func moveTopStepInScope(scope, stepID string, shouldMoveToRedo bool, deps Deps) 
 		return loadErr
 	}
 	if shouldMoveToRedo {
-		if len(idx.Undo) > 0 && idx.Undo[len(idx.Undo)-1] == stepID {
-			idx.Undo = idx.Undo[:len(idx.Undo)-1]
-			idx.Redo = append(idx.Redo, stepID)
-			return saveScopeIndex(scopeDir, idx)
+		pos := findStepIndex(idx.Undo, stepID)
+		if pos < 0 {
+			return nil
 		}
-		return nil
-	}
-	if len(idx.Redo) > 0 && idx.Redo[len(idx.Redo)-1] == stepID {
-		idx.Redo = idx.Redo[:len(idx.Redo)-1]
-		idx.Undo = append(idx.Undo, stepID)
+		idx.Undo = append(idx.Undo[:pos], idx.Undo[pos+1:]...)
+		idx.Redo = append(idx.Redo, stepID)
 		return saveScopeIndex(scopeDir, idx)
 	}
-	return nil
+	pos := findStepIndex(idx.Redo, stepID)
+	if pos < 0 {
+		return nil
+	}
+	idx.Redo = append(idx.Redo[:pos], idx.Redo[pos+1:]...)
+	idx.Undo = append(idx.Undo, stepID)
+	return saveScopeIndex(scopeDir, idx)
 }
 
 func transitionScopeStep(scope, fallbackRoot string, isUndo bool, deps Deps) (count int, stepIDs []string, err error) {

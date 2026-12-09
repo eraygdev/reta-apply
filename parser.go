@@ -510,7 +510,13 @@ func (p *markdownParser) resolveFenceFilePath(fence fencedBlock) (string, []stri
 		}
 	}
 	if filePath != p.currentFile || len(p.currentFiles) > 1 {
-		p.flushPendingFind()
+		isReplacingPending := p.pendingLabel == labelReplace && p.hasPendingFind
+		if isReplacingPending && (p.pendingFile == "" || containsPath(p.pendingFiles, filePath)) {
+			p.pendingFile = filePath
+			p.pendingFiles = nil
+		} else {
+			p.flushPendingFind()
+		}
 		p.currentFile = filePath
 		p.currentFiles = []string{filePath}
 		p.currentFileRaw = ""
@@ -518,6 +524,15 @@ func (p *markdownParser) resolveFenceFilePath(fence fencedBlock) (string, []stri
 		p.hasProseAfterEmitted = false
 	}
 	return filePath, nil, true
+}
+
+func containsPath(paths []string, target string) bool {
+	for _, cand := range paths {
+		if cand == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *markdownParser) setPendingFind(spec pendingFindSpec) {
@@ -1643,6 +1658,13 @@ func collectDiffHunk(lines []string, startIdx, oldRem, newRem int, hasCounts boo
 		}
 		if (!hasCounts || (oldRem <= 0 && newRem <= 0)) &&
 			(strings.HasPrefix(line, diffOldFilePrefix) || strings.HasPrefix(line, diffNewFilePrefix)) {
+			break
+		}
+		if hasCounts && oldRem <= 0 && newRem <= 0 &&
+			!strings.HasPrefix(line, "-") &&
+			!strings.HasPrefix(line, "+") &&
+			!strings.HasPrefix(line, " ") &&
+			line != diffNoNewlineMeta {
 			break
 		}
 		switch {

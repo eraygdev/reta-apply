@@ -200,7 +200,8 @@ func isWindowsPIDAlive(pid int) bool {
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return false
+		// Elevated processes return access denied.
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 	}
 	defer func() {
 		_ = windows.CloseHandle(h)

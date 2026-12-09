@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	loopbackBindAddr   = loopbackHost + ":0"
-	serverReadTimeout  = 15 * time.Second
-	serverWriteTimeout = 15 * time.Second
+	loopbackBindAddr    = loopbackHost + ":0"
+	serverReadTimeout   = 15 * time.Second
+	serverWriteTimeout  = 15 * time.Second
+	readHeaderTimeout   = 5 * time.Second
+	maxRequestBodyBytes = 16 * 1024 * 1024
 	shutdownGraceDelay  = 200 * time.Millisecond
 	beaconCloseDelay    = 1500 * time.Millisecond
 	hudActiveGrace      = 2 * time.Second
@@ -161,9 +163,10 @@ func StartInteractiveUIWithDeps(root, initialMarkdown string, deps Deps) error {
 	}
 
 	srv := &http.Server{
-		Handler:      newServerMux(state),
-		ReadTimeout:  serverReadTimeout,
-		WriteTimeout: serverWriteTimeout,
+		Handler:           newServerMux(state),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
 	}
 
 	go func() {
@@ -256,10 +259,16 @@ func writeNoStoreContent(w http.ResponseWriter, contentType string, body []byte)
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	err := json.NewDecoder(r.Body).Decode(dst)
 	if err != nil {
 		if allowEmpty && errors.Is(err, io.EOF) {
 			return true
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return false
 		}
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return false

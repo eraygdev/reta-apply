@@ -16,6 +16,7 @@ var hudAppliedMap = {};
 var hudMarkdownHash = "";
 var hudGeneration = 0;
 var hudTimerGen = 0;
+var hudStateEpoch = 0;
 var hudPollTimer = null;
 var hudBusy = false;
 var hudForceModal = window.RetaApplyCommon.createForceModalController({
@@ -218,13 +219,14 @@ function supersededCloseHUD() {
 
 function loadHUDState(isInitial) {
   if (hudBusy || isDismissed || isSuperseded) return;
+  var reqEpoch = hudStateEpoch;
   var url = "/api/hud/state";
   if (!isInitial && hudGeneration > 0) {
     url += "?gen=" + encodeURIComponent(String(hudGeneration));
   }
   hudFetch(url)
     .then(function (data) {
-      if (isDismissed || isSuperseded) return;
+      if (isDismissed || isSuperseded || hudBusy || reqEpoch !== hudStateEpoch) return;
       if (isInitial) {
         hudGeneration = data.generation || 0;
         hudTimerGen = data.timer_gen || 0;
@@ -275,6 +277,7 @@ function loadHUDState(isInitial) {
 function onHUDProjectChange(sel) {
   if (hudBusy) return;
   hudBusy = true;
+  hudStateEpoch++;
   renderHUD();
   hudFetch("/api/hud/project", {
     method: "POST",
@@ -345,6 +348,7 @@ function handleHUDApply() {
 
 function executeHUDApply(selected) {
   hudBusy = true;
+  hudStateEpoch++;
   renderHUD();
   window.RetaApplyCommon.submitApply({
     token: token,
@@ -369,6 +373,7 @@ function executeHUDApply(selected) {
 function runHUDHistoryAction(action, errPrefix) {
   if (hudBusy) return;
   hudBusy = true;
+  hudStateEpoch++;
   renderHUD();
   window.RetaApplyCommon.submitHistoryStep({
     token: token,

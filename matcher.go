@@ -724,7 +724,10 @@ func isWholeLineAnchor(req matchRequest, startByte, endByte int) (startLn, endLn
 	if strings.TrimSpace(req.fileText[lineStart:startByte]) != "" {
 		return 0, 0, 0, 0, false
 	}
-	if strings.TrimSpace(req.fileText[endByte:lineEnd]) != "" {
+	if endByte < lineEnd && strings.TrimSpace(req.fileText[endByte:lineEnd]) != "" {
+		return 0, 0, 0, 0, false
+	}
+	if endByte > lineEnd && (endByte != lineEnd+1 || lineEnd >= len(req.fileText) || req.fileText[lineEnd] != '\n') {
 		return 0, 0, 0, 0, false
 	}
 	return startLn, endLn, lineStart, lineEnd, true
@@ -1085,7 +1088,8 @@ func findIndentMatches(req matchRequest) []MatchCandidate {
 func findBlankTolerantIndentMatches(req matchRequest) []MatchCandidate {
 	rawFind := trimOuterBlankLines(strings.Split(req.findText, "\n"))
 	nonEmptyFind := filterNonEmptyLines(rawFind)
-	if len(nonEmptyFind) < 2 || len(req.spans) <= len(nonEmptyFind) {
+	hasFindBlanks := len(rawFind) != len(nonEmptyFind)
+	if len(nonEmptyFind) < 2 || len(req.spans) < len(nonEmptyFind) || (!hasFindBlanks && len(req.spans) == len(nonEmptyFind)) {
 		return nil
 	}
 	dedentedFind, findIndent := dedentLines(nonEmptyFind)
@@ -1108,7 +1112,7 @@ func findBlankTolerantIndentMatches(req matchRequest) []MatchCandidate {
 			collected = append(collected, req.spans[j])
 			endIdx = j
 		}
-		if len(collected) != len(nonEmptyFind) || endIdx-i+1 == len(nonEmptyFind) {
+		if len(collected) != len(nonEmptyFind) || (!hasFindBlanks && endIdx-i+1 == len(nonEmptyFind)) {
 			continue
 		}
 		dedentedWin, winIndent := dedentWindow(collected)

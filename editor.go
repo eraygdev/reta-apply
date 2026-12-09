@@ -267,16 +267,20 @@ func isEditorRunning(editor string) bool {
 	case "linux":
 		return isLinuxProcessRunning(base)
 	case "darwin":
-		pattern := base
+		var pattern string
 		switch base {
-		case DefaultEditor, editorCodeInsiders:
-			pattern = "Visual Studio Code"
+		case DefaultEditor:
+			pattern = "/Visual Studio Code.app/"
+		case editorCodeInsiders:
+			pattern = "/Visual Studio Code - Insiders.app/"
 		case editorCursor:
-			pattern = "Cursor"
+			pattern = "/Cursor.app/"
 		case editorZed, editorZeditor:
-			pattern = "Zed"
+			pattern = "/Zed.app/"
+		default:
+			return exec.Command("pgrep", "-ix", base).Run() == nil
 		}
-		return exec.Command("pgrep", "-if", pattern).Run() == nil
+		return exec.Command("pgrep", "-f", pattern).Run() == nil
 	case "windows":
 		exeName := base + ".exe"
 		switch base {
@@ -446,6 +450,9 @@ func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count 
 func openVSCodeWorkspaceDirs() []string {
 	var dirs []string
 	for _, ed := range []string{DefaultEditor, editorCodeInsiders, editorCursor} {
+		if !isEditorRunning(ed) {
+			continue
+		}
 		st, ok := readVSCodeStorage(ed)
 		if !ok {
 			continue
