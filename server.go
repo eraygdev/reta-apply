@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	loopbackBindAddr   = "127.0.0.1:0"
+	loopbackBindAddr   = loopbackHost + ":0"
 	serverReadTimeout  = 15 * time.Second
 	serverWriteTimeout = 15 * time.Second
 	shutdownGraceDelay  = 200 * time.Millisecond
@@ -47,7 +47,6 @@ type serverState struct {
 	DismissedHash     string
 	HUDGeneration     uint64
 	HUDTimerGen       uint64
-	LastHUDActive     time.Time
 	LastHUDLaunch     time.Time
 	HUDSizePreset     string
 	CachedHUDAnalysis *AnalyzeResult
@@ -57,10 +56,40 @@ type serverState struct {
 	CachedHUDAt       time.Time
 	OnIdleClose       func(delay time.Duration)
 	OnActivity        func()
+	OpenBrowser       func(string)
 	Deps              Deps
 	ShutdownSig       chan struct{}
 	closeOnce         sync.Once
 	closeTimer        *time.Timer
+}
+
+type hudProjectItem struct {
+	Root string `json:"root"`
+	Name string `json:"name"`
+}
+
+func (s *serverState) openBrowserURL(rawURL string) {
+	if s.OpenBrowser != nil {
+		s.OpenBrowser(rawURL)
+		return
+	}
+	openBrowser(rawURL)
+}
+
+func (s *serverState) invalidateHUDCacheLocked() {
+	s.CachedHUDRev++
+	s.CachedHUDAnalysis = nil
+}
+
+func (s *serverState) storeCachedHUDAnalysisLocked(root string, gen, rev uint64, analysis AnalyzeResult) {
+	if s.Root != root || s.HUDGeneration != gen || s.CachedHUDRev != rev {
+		return
+	}
+	copyVal := analysis
+	s.CachedHUDAnalysis = &copyVal
+	s.CachedHUDRoot = root
+	s.CachedHUDGen = gen
+	s.CachedHUDAt = time.Now()
 }
 
 func (s *serverState) cancelPendingClose() {
@@ -143,7 +172,7 @@ func StartInteractiveUIWithDeps(root, initialMarkdown string, deps Deps) error {
 		}
 	}()
 
-	appURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
+	appURL := buildLocalURL(port, "/", token)
 	infof("Web UI running at: %s", appURL)
 	openBrowser(appURL)
 
@@ -345,8 +374,7 @@ func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 			s.WebMarkdown = payload.Markdown
 		} else {
 			s.Markdown = payload.Markdown
-			s.CachedHUDRev++
-			s.CachedHUDAnalysis = nil
+			s.invalidateHUDCacheLocked()
 		}
 	}
 
@@ -398,8 +426,7 @@ func (s *serverState) handleAPIApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.CachedHUDRev++
-	s.CachedHUDAnalysis = nil
+	s.invalidateHUDCacheLocked()
 
 	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
 	if analyzeErr != nil {
@@ -447,8 +474,7 @@ func (s *serverState) handleHistoryStep(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	s.CachedHUDRev++
-	s.CachedHUDAnalysis = nil
+	s.invalidateHUDCacheLocked()
 
 	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
 	if analyzeErr != nil {
@@ -538,7 +564,6 @@ func (s *serverState) handleHUD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Lock()
-	s.LastHUDActive = time.Now()
 	s.HasActiveHUD = true
 	onActivity := s.OnActivity
 	s.Unlock()
@@ -556,15 +581,33 @@ func (s *serverState) handleAPIPing(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func buildHUDProjectItems(openProjects []string) []hudProjectItem {
+	items := make([]hudProjectItem, 0, len(openProjects))
+	for _, p := range openProjects {
+		items = append(items, hudProjectItem{Root: p, Name: filepath.Base(p)})
+	}
+	return items
+}
+
+func (s *serverState) resolveHUDAnalysis(root string, rawOps []ParsedOp, generation, rev uint64, deps Deps, cached *AnalyzeResult) (AnalyzeResult, error) {
+	if cached != nil {
+		return *cached, nil
+	}
+	computed, err := AnalyzeWorkspaceWithDeps(root, rawOps, ScopeHUD, deps)
+	if err != nil {
+		return AnalyzeResult{}, err
+	}
+	s.Lock()
+	s.storeCachedHUDAnalysisLocked(root, generation, rev, computed)
+	s.Unlock()
+	return computed, nil
+}
+
 func (s *serverState) handleAPIHUDState(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, "") {
 		return
 	}
-	reqGenStr := strings.TrimSpace(r.URL.Query().Get("gen"))
 	s.Lock()
-	if reqGenStr == "" || reqGenStr == strconv.FormatUint(s.HUDGeneration, 10) {
-		s.LastHUDActive = time.Now()
-	}
 	root := s.Root
 	openProjects := append([]string(nil), s.OpenProjects...)
 	rawOps := append([]ParsedOp(nil), s.RawOps...)
@@ -574,41 +617,21 @@ func (s *serverState) handleAPIHUDState(w http.ResponseWriter, r *http.Request) 
 	timerGen := s.HUDTimerGen
 	rev := s.CachedHUDRev
 	deps := s.Deps
-	var analysis AnalyzeResult
-	hasCached := s.CachedHUDAnalysis != nil &&
+	var cached *AnalyzeResult
+	if s.CachedHUDAnalysis != nil &&
 		s.CachedHUDRoot == root &&
 		s.CachedHUDGen == generation &&
 		s.CachedHUDRev == rev &&
-		time.Since(s.CachedHUDAt) < hudAnalysisCacheTTL
-	if hasCached {
-		analysis = *s.CachedHUDAnalysis
+		time.Since(s.CachedHUDAt) < hudAnalysisCacheTTL {
+		copyVal := *s.CachedHUDAnalysis
+		cached = &copyVal
 	}
 	s.Unlock()
 
-	if !hasCached {
-		computed, err := AnalyzeWorkspaceWithDeps(root, rawOps, ScopeHUD, deps)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		analysis = computed
-		s.Lock()
-		if s.Root == root && s.HUDGeneration == generation && s.CachedHUDRev == rev {
-			copyVal := computed
-			s.CachedHUDAnalysis = &copyVal
-			s.CachedHUDRoot = root
-			s.CachedHUDGen = generation
-			s.CachedHUDAt = time.Now()
-		}
-		s.Unlock()
-	}
-	type projectItem struct {
-		Root string `json:"root"`
-		Name string `json:"name"`
-	}
-	projItems := make([]projectItem, 0, len(openProjects))
-	for _, p := range openProjects {
-		projItems = append(projItems, projectItem{Root: p, Name: filepath.Base(p)})
+	analysis, err := s.resolveHUDAnalysis(root, rawOps, generation, rev, deps, cached)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -617,7 +640,7 @@ func (s *serverState) handleAPIHUDState(w http.ResponseWriter, r *http.Request) 
 		"markdown_hash": mdHash,
 		"generation":    generation,
 		"timer_gen":     timerGen,
-		"open_projects": projItems,
+		"open_projects": buildHUDProjectItems(openProjects),
 		"size_preset":   sizePreset,
 		"dimensions":    hudDimensionMap(),
 		"analysis":      analysis,
@@ -642,28 +665,18 @@ func (s *serverState) handleAPIHUDProject(w http.ResponseWriter, r *http.Request
 
 	s.Lock()
 	s.Root = resolved
-	s.CachedHUDRev++
-	s.CachedHUDAnalysis = nil
+	s.invalidateHUDCacheLocked()
 	rawOps := append([]ParsedOp(nil), s.RawOps...)
 	gen := s.HUDGeneration
 	rev := s.CachedHUDRev
 	deps := s.Deps
 	s.Unlock()
 
-	analysis, err := AnalyzeWorkspaceWithDeps(resolved, rawOps, ScopeHUD, deps)
+	analysis, err := s.resolveHUDAnalysis(resolved, rawOps, gen, rev, deps, nil)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.Lock()
-	if s.Root == resolved && s.HUDGeneration == gen && s.CachedHUDRev == rev {
-		copyVal := analysis
-		s.CachedHUDAnalysis = &copyVal
-		s.CachedHUDRoot = resolved
-		s.CachedHUDGen = gen
-		s.CachedHUDAt = time.Now()
-	}
-	s.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"root":         resolved,
 		"project_name": filepath.Base(resolved),
@@ -719,8 +732,8 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 			warnf("%v", clearErr)
 		}
 	}
-	fullURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
-	openBrowser(fullURL)
+	fullURL := buildLocalURL(port, "/", token)
+	s.openBrowserURL(fullURL)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -747,10 +760,8 @@ func (s *serverState) handleAPIHUDDismiss(w http.ResponseWriter, r *http.Request
 	didDismiss := false
 	if reqHash == "" || reqHash == curHash {
 		s.DismissedHash = curHash
-		s.LastHUDActive = time.Time{}
 		s.HasActiveHUD = false
-		s.CachedHUDRev++
-		s.CachedHUDAnalysis = nil
+		s.invalidateHUDCacheLocked()
 		didDismiss = true
 	}
 	shouldClose := s.IsWatchMode && !s.HasActiveHUD && !s.HasActiveFullUI

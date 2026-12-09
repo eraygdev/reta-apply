@@ -40,25 +40,63 @@ type editorGotoRequest struct {
 	winCount  int
 }
 
+type editorRuntime struct {
+	statFile         func(string) error
+	lookPath         func(string) (string, error)
+	isRunning        func(string) bool
+	checkVSWorkspace func(editorBin, editor, resolvedRoot string) (workspaceState, int)
+	runGoto          func(editorGotoRequest) error
+}
+
+func (rt editorRuntime) withDefaults() editorRuntime {
+	if rt.statFile == nil {
+		rt.statFile = func(path string) error {
+			_, err := os.Stat(path)
+			return err
+		}
+	}
+	if rt.lookPath == nil {
+		rt.lookPath = exec.LookPath
+	}
+	if rt.isRunning == nil {
+		rt.isRunning = isEditorRunning
+	}
+	if rt.checkVSWorkspace == nil {
+		rt.checkVSWorkspace = checkVSCodeWorkspace
+	}
+	if rt.runGoto == nil {
+		rt.runGoto = runEditorGoto
+	}
+	return rt
+}
+
 type openEditorOutcome struct {
 	OK      bool   `json:"ok"`
 	Warning string `json:"warning,omitempty"`
 	Message string `json:"message,omitempty"`
 }
 
+type vscodeOpenedWindow struct {
+	Folder    string `json:"folder"`
+	FolderURI struct {
+		FSPath string `json:"fsPath"`
+		Path   string `json:"path"`
+	} `json:"folderUri"`
+	WorkspaceIdentifier struct {
+		ConfigPath string `json:"configPath"`
+	} `json:"workspaceIdentifier"`
+}
+
 type vscodeStorage struct {
 	WindowsState struct {
-		OpenedWindows []struct {
-			Folder    string `json:"folder"`
-			FolderURI struct {
-				FSPath string `json:"fsPath"`
-				Path   string `json:"path"`
-			} `json:"folderUri"`
-			WorkspaceIdentifier struct {
-				ConfigPath string `json:"configPath"`
-			} `json:"workspaceIdentifier"`
-		} `json:"openedWindows"`
+		OpenedWindows []vscodeOpenedWindow `json:"openedWindows"`
 	} `json:"windowsState"`
+}
+
+func editorNotRunningOutcome(displayName, root string) openEditorOutcome {
+	return openEditorOutcome{
+		Warning: fmt.Sprintf("%s is not running. Open '%s' in %s first.", displayName, filepath.Base(root), displayName),
+	}
 }
 
 func openFileInEditor(root, rawPath string, line int) (openEditorOutcome, error) {
@@ -66,63 +104,37 @@ func openFileInEditor(root, rawPath string, line int) (openEditorOutcome, error)
 }
 
 func openFileInEditorWithDeps(deps Deps, root, rawPath string, line int) (openEditorOutcome, error) {
-	cleanInput := filepath.Clean(strings.TrimSpace(rawPath))
-	if cleanInput == "." {
-		return openEditorOutcome{Warning: "Target file path is empty."}, nil
-	}
-	resolvedRoot, resolvedTarget, relPosix, err := resolvePathWithinRoot(pathCheckRequest{
-		root:             root,
-		rawPath:          cleanInput,
-		shouldAllowAbs:   true,
-		shouldAllowEqual: true,
-	})
+	return openFileInEditorWithRuntime(deps, editorRuntime{}, root, rawPath, line)
+}
+
+func openFileInEditorWithRuntime(deps Deps, rt editorRuntime, root, rawPath string, line int) (openEditorOutcome, error) {
+	rt = rt.withDefaults()
+	resolvedRoot, resolvedTarget, relPosix, warnOut, err := validateEditorTarget(rt, root, rawPath)
 	if err != nil {
 		return openEditorOutcome{}, err
 	}
-	if _, statErr := os.Stat(resolvedTarget); statErr != nil {
-		return openEditorOutcome{
-			Warning: fmt.Sprintf("File does not exist on disk yet: %s", relPosix),
-		}, nil
+	if warnOut != nil {
+		return *warnOut, nil
+	}
+
+	editor, editorBin, cliWarn := resolveEditorCommand(deps, rt)
+	if cliWarn != nil {
+		return *cliWarn, nil
+	}
+
+	displayName := editorDisplayName(editor)
+	if !rt.isRunning(editor) {
+		return editorNotRunningOutcome(displayName, resolvedRoot), nil
+	}
+
+	winCount, wsWarn := resolveVSCodeOpenCount(rt, editorBin, editor, displayName, resolvedRoot)
+	if wsWarn != nil {
+		return *wsWarn, nil
 	}
 
 	if line < 1 {
 		line = 1
 	}
-
-	editor := strings.TrimSpace(deps.editorName())
-	if editor == "" {
-		editor = DefaultEditor
-	}
-	editorBin, lookErr := exec.LookPath(editor)
-	if lookErr != nil {
-		return openEditorOutcome{
-			Warning: fmt.Sprintf("Editor CLI '%s' was not found on PATH.", editor),
-		}, nil
-	}
-
-	displayName := editorDisplayName(editor)
-	if !isEditorRunning(editor) {
-		return openEditorOutcome{
-			Warning: fmt.Sprintf("%s is not running. Open '%s' in %s first.", displayName, filepath.Base(resolvedRoot), displayName),
-		}, nil
-	}
-
-	winCount := 0
-	if isVSCodeLike(editor) {
-		wsState, count := checkVSCodeWorkspace(editorBin, editor, resolvedRoot)
-		winCount = count
-		switch wsState {
-		case stateNotRunning:
-			return openEditorOutcome{
-				Warning: fmt.Sprintf("%s is not running. Open '%s' in %s first.", displayName, filepath.Base(resolvedRoot), displayName),
-			}, nil
-		case stateProjectNotOpen:
-			return openEditorOutcome{
-				Warning: fmt.Sprintf("Project '%s' is not open in %s. Open the project folder first.", filepath.Base(resolvedRoot), displayName),
-			}, nil
-		}
-	}
-
 	gotoReq := editorGotoRequest{
 		editorBin: editorBin,
 		editor:    editor,
@@ -130,7 +142,7 @@ func openFileInEditorWithDeps(deps Deps, root, rawPath string, line int) (openEd
 		line:      line,
 		winCount:  winCount,
 	}
-	if runErr := runEditorGoto(gotoReq); runErr != nil {
+	if runErr := rt.runGoto(gotoReq); runErr != nil {
 		return openEditorOutcome{}, fmt.Errorf("opening %s in %s: %w", relPosix, displayName, runErr)
 	}
 	return openEditorOutcome{
@@ -139,27 +151,81 @@ func openFileInEditorWithDeps(deps Deps, root, rawPath string, line int) (openEd
 	}, nil
 }
 
+func validateEditorTarget(rt editorRuntime, root, rawPath string) (resolvedRoot, resolvedTarget, relPosix string, warnOut *openEditorOutcome, err error) {
+	cleanInput := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleanInput == "." {
+		return "", "", "", &openEditorOutcome{Warning: "Target file path is empty."}, nil
+	}
+	resolvedRoot, resolvedTarget, relPosix, err = resolvePathWithinRoot(pathCheckRequest{
+		root:             root,
+		rawPath:          cleanInput,
+		shouldAllowAbs:   true,
+		shouldAllowEqual: true,
+	})
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if statErr := rt.statFile(resolvedTarget); statErr != nil {
+		return "", "", "", &openEditorOutcome{
+			Warning: fmt.Sprintf("File does not exist on disk yet: %s", relPosix),
+		}, nil
+	}
+	return resolvedRoot, resolvedTarget, relPosix, nil, nil
+}
+
+func resolveEditorCommand(deps Deps, rt editorRuntime) (editor, editorBin string, warnOut *openEditorOutcome) {
+	editor = strings.TrimSpace(deps.editorName())
+	if editor == "" {
+		editor = DefaultEditor
+	}
+	editorBin, lookErr := rt.lookPath(editor)
+	if lookErr != nil {
+		return "", "", &openEditorOutcome{
+			Warning: fmt.Sprintf("Editor CLI '%s' was not found on PATH.", editor),
+		}
+	}
+	return editor, editorBin, nil
+}
+
+func resolveVSCodeOpenCount(rt editorRuntime, editorBin, editor, displayName, resolvedRoot string) (int, *openEditorOutcome) {
+	if !isVSCodeLike(editor) {
+		return 0, nil
+	}
+	wsState, count := rt.checkVSWorkspace(editorBin, editor, resolvedRoot)
+	switch wsState {
+	case stateNotRunning:
+		out := editorNotRunningOutcome(displayName, resolvedRoot)
+		return 0, &out
+	case stateProjectNotOpen:
+		return 0, &openEditorOutcome{
+			Warning: fmt.Sprintf("Project '%s' is not open in %s. Open the project folder first.", filepath.Base(resolvedRoot), displayName),
+		}
+	default:
+		return count, nil
+	}
+}
+
+func buildEditorGotoArgs(editor, absPath string, line, winCount int) []string {
+	target := fmt.Sprintf("%s:%d", absPath, line)
+	base := strings.ToLower(filepath.Base(editor))
+	switch {
+	case isVSCodeLike(base):
+		if winCount == 1 {
+			return []string{"--reuse-window", "--goto", target}
+		}
+		return []string{"--goto", target}
+	case base == editorZed || base == editorZeditor:
+		return []string{"-e", target}
+	default:
+		return []string{absPath}
+	}
+}
+
 func runEditorGoto(req editorGotoRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), editorExecTimeout)
 	defer cancel()
 
-	target := fmt.Sprintf("%s:%d", req.absPath, req.line)
-	base := strings.ToLower(filepath.Base(req.editor))
-
-	var args []string
-	switch {
-	case isVSCodeLike(base):
-		if req.winCount == 1 {
-			args = []string{"--reuse-window", "--goto", target}
-		} else {
-			args = []string{"--goto", target}
-		}
-	case base == editorZed || base == editorZeditor:
-		args = []string{"-e", target}
-	default:
-		args = []string{req.absPath}
-	}
-
+	args := buildEditorGotoArgs(req.editor, req.absPath, req.line, req.winCount)
 	cmd := exec.CommandContext(ctx, req.editorBin, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -276,36 +342,45 @@ func matchesLinuxEditor(base, comm, cmdline string) bool {
 	}
 }
 
+func parseVSCodeStatusOutput(statusText, rootBase string) (isNotRunning, isStatusMatched bool, windowCount int) {
+	if strings.Contains(strings.ToLower(statusText), "is not running") {
+		return true, false, 0
+	}
+	for _, rawLine := range strings.Split(statusText, "\n") {
+		if !strings.Contains(rawLine, "Window (") {
+			continue
+		}
+		windowCount++
+		if rootBase != "" && matchesVSCodeWindowTitle(rawLine, rootBase) {
+			isStatusMatched = true
+		}
+	}
+	return false, isStatusMatched, windowCount
+}
+
+func classifyVSCodeWorkspace(isStatusMatched, isStorageMatched bool, windowCount, storageCount int) workspaceState {
+	if isStatusMatched || isStorageMatched {
+		return stateProjectOpen
+	}
+	if windowCount > 0 || storageCount > 0 {
+		return stateProjectNotOpen
+	}
+	return stateUnknown
+}
+
 func checkVSCodeWorkspace(editorBin, editor, resolvedRoot string) (workspaceState, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), editorStatusTimeout)
 	defer cancel()
 
 	out, _ := exec.CommandContext(ctx, editorBin, "--status").CombinedOutput()
-	statusText := string(out)
-	if strings.Contains(strings.ToLower(statusText), "is not running") {
+	rootBase := strings.ToLower(filepath.Base(resolvedRoot))
+	isNotRunning, isStatusMatched, windowCount := parseVSCodeStatusOutput(string(out), rootBase)
+	if isNotRunning {
 		return stateNotRunning, 0
 	}
 
-	rootBase := strings.ToLower(filepath.Base(resolvedRoot))
-	var windowLines []string
-	isStatusMatched := false
-	for _, rawLine := range strings.Split(statusText, "\n") {
-		if strings.Contains(rawLine, "Window (") {
-			windowLines = append(windowLines, rawLine)
-			if rootBase != "" && matchesVSCodeWindowTitle(rawLine, rootBase) {
-				isStatusMatched = true
-			}
-		}
-	}
-
 	isStorageMatched, storageCount := hasStorageOpenedFolder(editor, resolvedRoot)
-	if isStatusMatched || isStorageMatched {
-		return stateProjectOpen, len(windowLines)
-	}
-	if len(windowLines) > 0 || storageCount > 0 {
-		return stateProjectNotOpen, len(windowLines)
-	}
-	return stateUnknown, len(windowLines)
+	return classifyVSCodeWorkspace(isStatusMatched, isStorageMatched, windowCount, storageCount), windowCount
 }
 
 func matchesVSCodeWindowTitle(rawLine, rootBase string) bool {
@@ -335,6 +410,23 @@ func readVSCodeStorage(editor string) (vscodeStorage, bool) {
 	return st, err == nil && ok
 }
 
+func openedWindowFolders(win vscodeOpenedWindow, includeConfig bool) []string {
+	candidates := []string{win.Folder, win.FolderURI.FSPath, win.FolderURI.Path}
+	if includeConfig {
+		candidates = append(candidates, win.WorkspaceIdentifier.ConfigPath)
+	}
+	var folders []string
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if decoded := decodeVSCodePath(cand); decoded != "" {
+			folders = append(folders, resolveAbs(decoded))
+		}
+	}
+	return folders
+}
+
 func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count int) {
 	st, ok := readVSCodeStorage(editor)
 	if !ok {
@@ -342,16 +434,8 @@ func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count 
 	}
 	opened := st.WindowsState.OpenedWindows
 	for _, win := range opened {
-		candidates := []string{win.Folder, win.FolderURI.FSPath, win.FolderURI.Path, win.WorkspaceIdentifier.ConfigPath}
-		for _, cand := range candidates {
-			if cand == "" {
-				continue
-			}
-			folderPath := decodeVSCodePath(cand)
-			if folderPath == "" {
-				continue
-			}
-			if isWithinDir(resolveAbs(folderPath), resolvedRoot, true) {
+		for _, folderPath := range openedWindowFolders(win, true) {
+			if isWithinDir(folderPath, resolvedRoot, true) {
 				return true, len(opened)
 			}
 		}
@@ -367,14 +451,8 @@ func openVSCodeWorkspaceDirs() []string {
 			continue
 		}
 		for _, win := range st.WindowsState.OpenedWindows {
-			for _, cand := range []string{win.Folder, win.FolderURI.FSPath, win.FolderURI.Path} {
-				if cand == "" {
-					continue
-				}
-				if decoded := decodeVSCodePath(cand); decoded != "" {
-					dirs = append(dirs, resolveAbs(decoded))
-					break
-				}
+			if folders := openedWindowFolders(win, false); len(folders) > 0 {
+				dirs = append(dirs, folders[0])
 			}
 		}
 	}

@@ -136,17 +136,19 @@ var criticalOperatorPunct = map[string]bool{
 	"*": true, "/": true, "%": true, "^": true,
 }
 
+func stripScopePrefix(scope string) string {
+	trimmed := strings.TrimSpace(scope)
+	if dotIdx := strings.LastIndexByte(trimmed, '.'); dotIdx >= 0 && dotIdx+1 < len(trimmed) {
+		return trimmed[dotIdx+1:]
+	}
+	return trimmed
+}
+
 func scopeNamesEqual(a, b string) bool {
-	na := strings.TrimSpace(a)
-	nb := strings.TrimSpace(b)
+	na := stripScopePrefix(a)
+	nb := stripScopePrefix(b)
 	if na == "" || nb == "" {
 		return false
-	}
-	if dotIdx := strings.LastIndexByte(na, '.'); dotIdx >= 0 && dotIdx+1 < len(na) {
-		na = na[dotIdx+1:]
-	}
-	if dotIdx := strings.LastIndexByte(nb, '.'); dotIdx >= 0 && dotIdx+1 < len(nb) {
-		nb = nb[dotIdx+1:]
 	}
 	return strings.EqualFold(na, nb)
 }
@@ -176,12 +178,9 @@ func isTrivialSearchAnchor(findText, lang string) bool {
 }
 
 func prioritizeByScope(candidates []MatchCandidate, scopeHint string) []MatchCandidate {
-	if len(candidates) <= 1 || strings.TrimSpace(scopeHint) == "" {
+	target := stripScopePrefix(scopeHint)
+	if len(candidates) <= 1 || target == "" {
 		return candidates
-	}
-	target := scopeHint
-	if dotIdx := strings.LastIndexByte(target, '.'); dotIdx >= 0 && dotIdx+1 < len(target) {
-		target = target[dotIdx+1:]
 	}
 	var preferred, rest []MatchCandidate
 	for _, cand := range candidates {
@@ -195,6 +194,25 @@ func prioritizeByScope(candidates []MatchCandidate, scopeHint string) []MatchCan
 		return candidates
 	}
 	return append(preferred, rest...)
+}
+
+func findDirectMatches(req matchRequest) ([]MatchCandidate, int, MatchMethod, string) {
+	if candidates := findExactMatches(req); len(candidates) > 0 {
+		return candidates, exactMatchScore, MethodExact, "Exact match."
+	}
+	if candidates := findIndentMatches(req); len(candidates) > 0 {
+		return candidates, exactMatchScore, MethodIndent, "Exact code match (indentation adjusted)."
+	}
+	if candidates := findBlankTolerantIndentMatches(req); len(candidates) > 0 {
+		return candidates, blankDiffMatchScore, MethodIndent, "Exact code match (indentation or blank lines adjusted)."
+	}
+	if candidates := findTokenFormatMatches(req); len(candidates) > 0 {
+		return candidates, tokenFormatScore, MethodTokenFormat, "Autoformat difference (quotes, wrapping, or trailing commas)."
+	}
+	if candidates := findCodeTokenMatches(req); len(candidates) > 0 {
+		return candidates, codeTokenFormatScore, MethodCodeTokens, "Code tokens match (comments differ)."
+	}
+	return nil, 0, MethodNone, ""
 }
 
 // LocateMatches finds scored candidate spans.
@@ -216,29 +234,9 @@ func LocateMatches(fileText string, op ParsedOp) ([]MatchCandidate, int, MatchMe
 		spans:    splitLineSpans(fileNorm),
 	}
 
-	if candidates := findExactMatches(req); len(candidates) > 0 {
+	if candidates, score, method, reason := findDirectMatches(req); len(candidates) > 0 {
 		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: exactMatchScore, method: MethodExact, reason: "Exact match.",
-		})
-	}
-	if candidates := findIndentMatches(req); len(candidates) > 0 {
-		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: exactMatchScore, method: MethodIndent, reason: "Exact code match (indentation adjusted).",
-		})
-	}
-	if candidates := findBlankTolerantIndentMatches(req); len(candidates) > 0 {
-		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: blankDiffMatchScore, method: MethodIndent, reason: "Exact code match (indentation or blank lines adjusted).",
-		})
-	}
-	if candidates := findTokenFormatMatches(req); len(candidates) > 0 {
-		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: tokenFormatScore, method: MethodTokenFormat, reason: "Autoformat difference (quotes, wrapping, or trailing commas).",
-		})
-	}
-	if candidates := findCodeTokenMatches(req); len(candidates) > 0 {
-		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: codeTokenFormatScore, method: MethodCodeTokens, reason: "Code tokens match (comments differ).",
+			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: score, method: method, reason: reason,
 		})
 	}
 	if candidates, score, ok := findAlreadyAppliedMatches(req); ok {
@@ -304,22 +302,8 @@ func matchReplaceCandidates(req matchRequest) ([]MatchCandidate, int) {
 		lang:     req.lang,
 		spans:    req.spans,
 	}
-	if cands := findExactMatches(repReq); len(cands) > 0 {
-		return cands, exactMatchScore
-	}
-	if cands := findIndentMatches(repReq); len(cands) > 0 {
-		return cands, exactMatchScore
-	}
-	if cands := findBlankTolerantIndentMatches(repReq); len(cands) > 0 {
-		return cands, blankDiffMatchScore
-	}
-	if cands := findTokenFormatMatches(repReq); len(cands) > 0 {
-		return cands, tokenFormatScore
-	}
-	if cands := findCodeTokenMatches(repReq); len(cands) > 0 {
-		return cands, codeTokenFormatScore
-	}
-	return nil, 0
+	cands, score, _, _ := findDirectMatches(repReq)
+	return cands, score
 }
 
 func candidatesOverlap(a, b MatchCandidate) bool {
@@ -1856,10 +1840,7 @@ func canMeetFuzzyMinBound(winNonEmpty, findNonEmpty, winChars, findChars int) bo
 }
 
 func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
-	targetScope := q.scopeHint
-	if dotIdx := strings.LastIndexByte(targetScope, '.'); dotIdx >= 0 && dotIdx+1 < len(targetScope) {
-		targetScope = targetScope[dotIdx+1:]
-	}
+	targetScope := stripScopePrefix(q.scopeHint)
 
 	hasLeadingBlank := len(q.normFind) > 0 && q.normFind[0] == ""
 	hasTrailingBlank := len(q.normFind) > 0 && q.normFind[len(q.normFind)-1] == ""

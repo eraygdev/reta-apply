@@ -130,14 +130,8 @@ var knownDotfiles = map[string]bool{
 var extraKnownExts = map[string]bool{
 	".mod": true, ".sum": true, ".env": true, ".example": true, ".sample": true,
 	".template": true, ".gitignore": true, ".dockerignore": true, ".exportignore": true,
-	".editorconfig": true, ".prettierrc": true, ".eslintrc": true, ".conf": true,
-	".cfg": true, ".ini": true, ".lock": true, ".txt": true, ".mdx": true,
-	".rst": true, ".vue": true, ".svelte": true, ".astro": true, ".sass": true,
-	".less": true, ".proto": true, ".prisma": true, ".graphql": true, ".gql": true,
-	".cmake": true, ".gradle": true, ".bat": true, ".cmd": true, ".lua": true,
-	".pl": true, ".dart": true, ".ex": true, ".exs": true, ".erl": true,
-	".scala": true, ".groovy": true, ".fs": true, ".vb": true, ".m": true,
-	".mm": true, ".jl": true, ".fish": true, ".zsh": true, ".mak": true,
+	".editorconfig": true, ".prettierrc": true, ".eslintrc": true,
+	".lock": true, ".txt": true, ".bat": true, ".cmd": true,
 }
 
 type pendingFindSpec struct {
@@ -619,31 +613,18 @@ func (p *markdownParser) flushPendingFind() {
 	}
 	rawWithHeader := withFileHeaderRaw(p.pendingFileRaw, p.pendingFindRaw)
 	if p.isPendingExplicit {
-		if p.pendingKind == OpDelete {
-			p.recordOp(ParsedOp{
-				Index:          len(p.ops) + 1,
-				FilePath:       p.pendingFile,
-				CandidateFiles: cloneMultiCandidates(p.pendingFiles),
-				Language:       DetectLanguage(p.pendingFile, p.pendingLang),
-				Kind:           OpDelete,
-				Find:           p.pendingFind,
-				RawMarkdown:    rawWithHeader,
-				ScopeHint:      p.pendingScope,
-			})
-		} else {
-			p.recordOp(ParsedOp{
-				Index:          len(p.ops) + 1,
-				FilePath:       p.pendingFile,
-				CandidateFiles: cloneMultiCandidates(p.pendingFiles),
-				Language:       DetectLanguage(p.pendingFile, p.pendingLang),
-				Kind:           p.pendingKind,
-				Find:           p.pendingFind,
-				RawMarkdown:    rawWithHeader,
-				ScopeHint:      p.pendingScope,
-				HasElision:     HasElision(p.pendingFind),
-				ParseError:     "Find block had no matching Replace block.",
-			})
-		}
+		p.recordOp(ParsedOp{
+			Index:          len(p.ops) + 1,
+			FilePath:       p.pendingFile,
+			CandidateFiles: cloneMultiCandidates(p.pendingFiles),
+			Language:       DetectLanguage(p.pendingFile, p.pendingLang),
+			Kind:           p.pendingKind,
+			Find:           p.pendingFind,
+			RawMarkdown:    rawWithHeader,
+			ScopeHint:      p.pendingScope,
+			HasElision:     HasElision(p.pendingFind),
+			ParseError:     "Find block had no matching Replace block.",
+		})
 		p.clearPendingFind()
 		return
 	}

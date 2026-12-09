@@ -1213,36 +1213,28 @@ function confirmForceApply() {
 
 function handleTierApplyClick() {
   if (isBusy || !analysisData) return;
-  var plan = window.RetaApplyCommon.collectTierApplyPlan(
-    analysisData.operations,
-    appliedMap,
-    applyTiers,
-    selectedCand,
-  );
-
-  if (Object.keys(plan.targets).length === 0) {
-    if (applyTiers.red && plan.blockedRedCount > 0) {
-      showToast(
-        "Unmatched/blocked Red items cannot be applied automatically.",
-        "warn",
+  window.RetaApplyCommon.runTierApplyPlan({
+    operations: analysisData.operations,
+    appliedMap: appliedMap,
+    activeTiers: applyTiers,
+    selectedCand: selectedCand,
+    blockedMsg: "Unmatched/blocked Red items cannot be applied automatically.",
+    emptyMsg: "No ready operations in the ticked tiers.",
+    onWarn: function (msg) {
+      showToast(msg, "warn");
+    },
+    onForce: function (plan) {
+      openForceModal(
+        plan.targets,
+        plan.redOps,
+        plan.nonRedCount,
+        plan.blockedRedCount,
       );
-    } else {
-      showToast("No ready operations in the ticked tiers.", "warn");
-    }
-    return;
-  }
-
-  if (applyTiers.red && plan.redOps.length > 0) {
-    openForceModal(
-      plan.targets,
-      plan.redOps,
-      plan.nonRedCount,
-      plan.blockedRedCount,
-    );
-    return;
-  }
-
-  sendApply(plan.targets, document.getElementById("applyTierBtn"), "Applying...");
+    },
+    onExecute: function (targets) {
+      sendApply(targets, document.getElementById("applyTierBtn"), "Applying...");
+    },
+  });
 }
 
 function applySelected() {
@@ -1271,28 +1263,18 @@ function sendApply(selected, triggerBtn, busyLabel) {
     return;
   }
   setBusy(true, triggerBtn, busyLabel);
-  fetchJSON("/api/apply", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ selected: selected, scope: "web" }),
+  window.RetaApplyCommon.submitApply({
+    token: token,
+    selected: selected,
+    scope: "web",
+    appliedMap: appliedMap,
+    checkedMap: checkedMap,
   })
-    .then(function (response) {
-      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        appliedMap,
-        response.applied_ids,
-        false,
-        checkedMap,
-      );
-      analysisData = response.analysis;
+    .then(function (result) {
+      appliedMap = result.appliedMap;
+      analysisData = result.response.analysis;
       setBusy(false);
-      if (response.warning) {
-        showToast(
-          "Applied " + response.applied_count + " change(s) with warning: " + response.warning,
-          "warn",
-        );
-      } else {
-        showToast("Applied " + response.applied_count + " change(s).", "ok");
-      }
+      showToast(result.toast.message, result.toast.variant);
     })
     .catch(function (err) {
       setBusy(false);
@@ -1300,62 +1282,34 @@ function sendApply(selected, triggerBtn, busyLabel) {
     });
 }
 
-function undo() {
+function runHistoryAction(action, btnId, busyLabel, errPrefix) {
   if (isBusy) return;
-  var btn = document.getElementById("undoBtn");
-  setBusy(true, btn, "Undoing...");
-  fetchJSON("/api/undo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scope: "web" }),
+  setBusy(true, document.getElementById(btnId), busyLabel);
+  window.RetaApplyCommon.submitHistoryStep({
+    token: token,
+    action: action,
+    scope: "web",
+    appliedMap: appliedMap,
+    checkedMap: checkedMap,
   })
-    .then(function (response) {
-      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        appliedMap,
-        response.undone_ids,
-        true,
-        null,
-      );
-      analysisData = response.analysis;
+    .then(function (result) {
+      appliedMap = result.appliedMap;
+      analysisData = result.response.analysis;
       setBusy(false);
-      showToast(
-        "Restored " + response.restored_count + " file(s) from backup.",
-        "ok",
-      );
+      showToast(result.toast.message, result.toast.variant);
     })
     .catch(function (err) {
       setBusy(false);
-      showToast("Undo failed: " + err.message, "err");
+      showToast(errPrefix + ": " + err.message, "err");
     });
 }
 
+function undo() {
+  runHistoryAction("undo", "undoBtn", "Undoing...", "Undo failed");
+}
+
 function redo() {
-  if (isBusy) return;
-  var btn = document.getElementById("redoBtn");
-  setBusy(true, btn, "Redoing...");
-  fetchJSON("/api/redo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scope: "web" }),
-  })
-    .then(function (response) {
-      appliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        appliedMap,
-        response.redone_ids,
-        false,
-        checkedMap,
-      );
-      analysisData = response.analysis;
-      setBusy(false);
-      showToast(
-        "Re-applied " + response.reapplied_count + " file(s) from redo history.",
-        "ok",
-      );
-    })
-    .catch(function (err) {
-      setBusy(false);
-      showToast("Redo failed: " + err.message, "err");
-    });
+  runHistoryAction("redo", "redoBtn", "Redoing...", "Redo failed");
 }
 
 function closeSession() {

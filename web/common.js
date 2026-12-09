@@ -191,6 +191,92 @@
     };
   }
 
+  function runTierApplyPlan(opts) {
+    var plan = collectTierApplyPlan(
+      opts.operations,
+      opts.appliedMap,
+      opts.activeTiers,
+      opts.selectedCand || null,
+    );
+    if (Object.keys(plan.targets).length === 0) {
+      if (opts.activeTiers.red && plan.blockedRedCount > 0) {
+        opts.onWarn(
+          opts.blockedMsg ||
+            "Blocked Red items cannot be applied automatically.",
+        );
+      } else {
+        opts.onWarn(
+          opts.emptyMsg || "No ready operations in the selected tiers.",
+        );
+      }
+      return;
+    }
+    if (opts.activeTiers.red && plan.redOps.length > 0) {
+      opts.onForce(plan);
+      return;
+    }
+    opts.onExecute(plan.targets);
+  }
+
+  function submitApply(opts) {
+    return fetchJSON(opts.token, "/api/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected: opts.selected, scope: opts.scope }),
+    }).then(function (response) {
+      var nextApplied = applyHistoryDelta(
+        opts.appliedMap,
+        response.applied_ids,
+        false,
+        opts.checkedMap || null,
+      );
+      var toast = response.warning
+        ? {
+            variant: "warn",
+            message:
+              "Applied " +
+              response.applied_count +
+              " change(s) with warning: " +
+              response.warning,
+          }
+        : {
+            variant: "ok",
+            message: "Applied " + response.applied_count + " change(s).",
+          };
+      return {
+        response: response,
+        appliedMap: nextApplied,
+        toast: toast,
+      };
+    });
+  }
+
+  function submitHistoryStep(opts) {
+    var isUndo = opts.action === "undo";
+    var endpoint = isUndo ? "/api/undo" : "/api/redo";
+    return fetchJSON(opts.token, endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: opts.scope }),
+    }).then(function (response) {
+      var deltaIds = isUndo ? response.undone_ids : response.redone_ids;
+      var nextApplied = applyHistoryDelta(
+        opts.appliedMap,
+        deltaIds,
+        isUndo,
+        isUndo ? null : opts.checkedMap || null,
+      );
+      var message = isUndo
+        ? "Restored " + response.restored_count + " file(s)."
+        : "Re-applied " + response.reapplied_count + " file(s).";
+      return {
+        response: response,
+        appliedMap: nextApplied,
+        toast: { variant: "ok", message: message },
+      };
+    });
+  }
+
   function showToastElement(elId, msg, cls) {
     var el = document.getElementById(elId);
     if (!el) return;
@@ -203,6 +289,9 @@
     escapeHtml: escapeHtml,
     fetchJSON: fetchJSON,
     collectTierApplyPlan: collectTierApplyPlan,
+    runTierApplyPlan: runTierApplyPlan,
+    submitApply: submitApply,
+    submitHistoryStep: submitHistoryStep,
     buildForceModalHTML: buildForceModalHTML,
     syncTierButton: syncTierButton,
     applyHistoryDelta: applyHistoryDelta,

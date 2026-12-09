@@ -50,7 +50,6 @@ const (
 	scoreNewFileBonus      = 30
 	minActionableScore     = -1 << 30
 	watchLogPerm           = 0o600
-	loopbackHostPrefix     = "127.0.0.1"
 )
 
 type hudWindowConfig struct {
@@ -80,6 +79,13 @@ type monitorRect struct {
 	IsPrimary bool `json:"is_primary"`
 }
 
+type watchHooks struct {
+	now          func() time.Time
+	findProjects func(Deps) []string
+	ensureServer func() (int, error)
+	launchHUD    func(hudURL, sizePreset string, deps Deps)
+}
+
 type watchCoordinator struct {
 	mu            sync.Mutex
 	srvMu         sync.Mutex
@@ -90,6 +96,36 @@ type watchCoordinator struct {
 	lastEvalKey   string
 	lastNonMDHash string
 	lastLogKey    string
+	hooks         watchHooks
+}
+
+func (wc *watchCoordinator) now() time.Time {
+	if wc.hooks.now != nil {
+		return wc.hooks.now()
+	}
+	return time.Now()
+}
+
+func (wc *watchCoordinator) findOpenProjects(deps Deps) []string {
+	if wc.hooks.findProjects != nil {
+		return wc.hooks.findProjects(deps)
+	}
+	return findOpenRetaProjects(deps)
+}
+
+func (wc *watchCoordinator) ensureHUDServerPort() (int, error) {
+	if wc.hooks.ensureServer != nil {
+		return wc.hooks.ensureServer()
+	}
+	return wc.ensureServerRunning()
+}
+
+func (wc *watchCoordinator) launchHUD(hudURL, sizePreset string, deps Deps) {
+	if wc.hooks.launchHUD != nil {
+		wc.hooks.launchHUD(hudURL, sizePreset, deps)
+		return
+	}
+	launchHUDWindow(hudURL, sizePreset, deps)
 }
 
 func (wc *watchCoordinator) ensureServerRunning() (int, error) {
@@ -231,12 +267,19 @@ func readWatchState(deps Deps) (watchStateFile, string, bool) {
 	return st, statePath, true
 }
 
+func openLockHandle(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), defaultDirPerm); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, privateFilePerm)
+}
+
 func pingWatchState(st watchStateFile) bool {
 	if st.Port <= 0 {
 		return false
 	}
 	client := &http.Client{Timeout: watchPingTimeout}
-	pingURL := fmt.Sprintf("http://127.0.0.1:%d/api/ping?token=%s", st.Port, st.Token)
+	pingURL := buildLocalURL(st.Port, "/api/ping", st.Token)
 	resp, err := client.Get(pingURL)
 	if err != nil {
 		return false
@@ -513,40 +556,16 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 	if !deps.runtimeConfig().HUDEnabled {
 		return
 	}
-	text, err := deps.readClipboard()
-	if err != nil {
-		wc.logOnce("clip_err:"+err.Error(), "clipboard read failed: %v", err)
-		return
-	}
-	if !LooksLikeEditMarkdown(text) {
-		hash := hashClipboardText(text)
-		wc.mu.Lock()
-		hasChanged := hash != wc.lastNonMDHash
-		wc.lastNonMDHash = hash
-		wc.lastEvalKey = ""
-		wc.mu.Unlock()
-		if hasChanged {
-			wc.state.Lock()
-			wc.state.DismissedHash = ""
-			wc.state.Unlock()
-		}
+	text, hash, ok := wc.readClipboardMarkdown(deps)
+	if !ok {
 		return
 	}
 
-	hash := hashClipboardText(text)
-	projects := findOpenRetaProjects(deps)
+	projects := wc.findOpenProjects(deps)
 	evalKey := hash + "|" + strings.Join(projects, "\n")
-
-	wc.mu.Lock()
-	if evalKey == wc.lastEvalKey && !isCopyEvent {
-		wc.mu.Unlock()
+	if wc.shouldSkipEvaluatedMarkdown(evalKey, isCopyEvent) {
 		return
 	}
-	wc.lastEvalKey = evalKey
-	wc.lastNonMDHash = ""
-	wc.lastLogKey = ""
-	wc.mu.Unlock()
-
 	if len(projects) == 0 {
 		wc.logOnce("no_proj:"+hash, "copied markdown ignored: no open .retasign project")
 		return
@@ -564,15 +583,61 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 		return
 	}
 
+	sizePreset, token, shouldLaunch := wc.prepareHUDLaunch(text, hash, bestRoot, rawOps, projects, isCopyEvent)
+	if !shouldLaunch {
+		return
+	}
+	wc.activateHUDWindow(bestRoot, sizePreset, token, len(rawOps), deps)
+}
+
+func (wc *watchCoordinator) readClipboardMarkdown(deps Deps) (text, hash string, isMarkdown bool) {
+	text, err := deps.readClipboard()
+	if err != nil {
+		wc.logOnce("clip_err:"+err.Error(), "clipboard read failed: %v", err)
+		return "", "", false
+	}
+	hash = hashClipboardText(text)
+	if LooksLikeEditMarkdown(text) {
+		return text, hash, true
+	}
+
+	wc.mu.Lock()
+	hasChanged := hash != wc.lastNonMDHash
+	wc.lastNonMDHash = hash
+	wc.lastEvalKey = ""
+	wc.mu.Unlock()
+	if hasChanged {
+		wc.state.Lock()
+		wc.state.DismissedHash = ""
+		wc.state.Unlock()
+	}
+	return "", "", false
+}
+
+func (wc *watchCoordinator) shouldSkipEvaluatedMarkdown(evalKey string, isCopyEvent bool) bool {
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+	if evalKey == wc.lastEvalKey && !isCopyEvent {
+		return true
+	}
+	wc.lastEvalKey = evalKey
+	wc.lastNonMDHash = ""
+	wc.lastLogKey = ""
+	return false
+}
+
+func (wc *watchCoordinator) prepareHUDLaunch(text, hash, bestRoot string, rawOps []ParsedOp, projects []string, isCopyEvent bool) (sizePreset, token string, shouldLaunch bool) {
+	now := wc.now()
 	wc.state.Lock()
 	if !isCopyEvent && wc.state.DismissedHash == hash {
 		wc.state.Unlock()
-		return
+		return "", "", false
 	}
+
 	isSameActiveHUD := isCopyEvent &&
 		wc.state.DismissedHash == "" &&
 		!wc.state.LastHUDLaunch.IsZero() &&
-		time.Since(wc.state.LastHUDLaunch) < hudActiveGrace &&
+		now.Sub(wc.state.LastHUDLaunch) < hudActiveGrace &&
 		hashClipboardText(wc.state.Markdown) == hash
 	if isSameActiveHUD && wc.state.HasActiveHUD {
 		wc.state.Root = bestRoot
@@ -581,12 +646,11 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 		wc.state.HUDTimerGen++
 		wc.state.CachedHUDRev++
 		wc.state.CachedHUDAnalysis = nil
-		wc.state.LastHUDActive = time.Now()
 		wc.state.Unlock()
 		wc.logf("resetting HUD countdown for %s (%d op(s))", bestRoot, len(rawOps))
-		return
+		return "", "", false
 	}
-	now := time.Now()
+
 	wc.state.Root = bestRoot
 	wc.state.Markdown = text
 	wc.state.RawOps = rawOps
@@ -597,17 +661,19 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 	wc.state.HUDTimerGen++
 	wc.state.CachedHUDRev++
 	wc.state.CachedHUDAnalysis = nil
-	wc.state.LastHUDActive = now
 	wc.state.LastHUDLaunch = now
-	sizePreset := wc.state.HUDSizePreset
-	token := wc.state.Token
+	sizePreset = wc.state.HUDSizePreset
+	token = wc.state.Token
 	wc.state.Unlock()
+	return sizePreset, token, true
+}
 
+func (wc *watchCoordinator) activateHUDWindow(bestRoot, sizePreset, token string, opCount int, deps Deps) {
 	// Clear closed HUD undo history.
 	if clearErr := ClearScopeHistoryWithDeps(ScopeHUD, deps); clearErr != nil {
 		wc.logf("failed to clear HUD undo cache: %v", clearErr)
 	}
-	port, srvErr := wc.ensureServerRunning()
+	port, srvErr := wc.ensureHUDServerPort()
 	if srvErr != nil {
 		wc.state.Lock()
 		wc.state.HasActiveHUD = false
@@ -615,9 +681,9 @@ func (wc *watchCoordinator) handleClipboardUpdate(isCopyEvent bool) {
 		wc.logf("failed to start HUD server: %v", srvErr)
 		return
 	}
-	hudURL := fmt.Sprintf("http://%s:%d/hud?token=%s", loopbackHostPrefix, port, token)
-	wc.logf("launching HUD for %s (%d op(s)) on port %d", bestRoot, len(rawOps), port)
-	launchHUDWindow(hudURL, sizePreset, deps)
+	hudURL := buildLocalURL(port, "/hud", token)
+	wc.logf("launching HUD for %s (%d op(s)) on port %d", bestRoot, opCount, port)
+	wc.launchHUD(hudURL, sizePreset, deps)
 }
 
 func disableChromiumProfileTranslate(profileDir string) {
@@ -633,11 +699,7 @@ func disableChromiumProfileTranslate(profileDir string) {
 	}
 }
 
-func launchChromiumHUD(cfg hudWindowConfig, deps Deps) bool {
-	browserBin := findChromiumBrowser()
-	if browserBin == "" {
-		return false
-	}
+func buildChromiumHUDArgs(cfg hudWindowConfig, profileDir string) []string {
 	args := []string{
 		"--app=" + cfg.URL,
 		fmt.Sprintf("--window-size=%d,%d", cfg.Width, cfg.Height),
@@ -647,18 +709,31 @@ func launchChromiumHUD(cfg hudWindowConfig, deps Deps) bool {
 	if cfg.HasPos {
 		args = append(args, fmt.Sprintf("--window-position=%d,%d", cfg.WinX, cfg.WinY))
 	}
+	if profileDir != "" {
+		args = append(args,
+			"--user-data-dir="+profileDir,
+			"--no-first-run",
+			"--no-default-browser-check",
+		)
+	}
+	return args
+}
+
+func launchChromiumHUD(cfg hudWindowConfig, deps Deps) bool {
+	browserBin := findChromiumBrowser()
+	if browserBin == "" {
+		return false
+	}
+	profileDir := ""
 	// Isolated profile enforces Chromium bounds.
 	if cacheDir, err := deps.cacheDir(); err == nil {
-		profileDir := filepath.Join(cacheDir, hudProfileDirName)
-		if mkErr := os.MkdirAll(profileDir, defaultDirPerm); mkErr == nil {
-			disableChromiumProfileTranslate(profileDir)
-			args = append(args,
-				"--user-data-dir="+profileDir,
-				"--no-first-run",
-				"--no-default-browser-check",
-			)
+		candidate := filepath.Join(cacheDir, hudProfileDirName)
+		if mkErr := os.MkdirAll(candidate, defaultDirPerm); mkErr == nil {
+			disableChromiumProfileTranslate(candidate)
+			profileDir = candidate
 		}
 	}
+	args := buildChromiumHUDArgs(cfg, profileDir)
 	cmd := exec.Command(browserBin, args...)
 	if err := cmd.Start(); err != nil {
 		return false
@@ -972,13 +1047,32 @@ func StartBackgroundWatchWithDeps(shouldWaitReady bool, deps Deps) (pid int, isS
 		return st.PID, false, nil
 	}
 
+	childPID, err := spawnDetachedWatchProcess(deps)
+	if err != nil {
+		return 0, false, err
+	}
+	if !shouldWaitReady {
+		return childPID, true, nil
+	}
+
+	if stPID, ready := waitUntilWatchReady(deps, watchReadyTimeout); ready {
+		return stPID, true, nil
+	}
+	logPath, logErr := deps.watchLogFile()
+	if logErr != nil {
+		return childPID, true, fmt.Errorf("background watcher did not become ready (%w)", logErr)
+	}
+	return childPID, true, fmt.Errorf("background watcher did not become ready (check %s)", logPath)
+}
+
+func spawnDetachedWatchProcess(deps Deps) (int, error) {
 	exePath, err := os.Executable()
 	if err != nil {
-		return 0, false, fmt.Errorf("resolving reta executable: %w", err)
+		return 0, fmt.Errorf("resolving reta executable: %w", err)
 	}
 	logFile, err := openWatchLogFile(deps)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 
 	cmd := exec.Command(exePath, deps.workerArgs()...)
@@ -989,28 +1083,23 @@ func StartBackgroundWatchWithDeps(shouldWaitReady bool, deps Deps) (pid int, isS
 
 	if startErr := cmd.Start(); startErr != nil {
 		_ = logFile.Close()
-		return 0, false, fmt.Errorf("starting background watcher: %w", startErr)
+		return 0, fmt.Errorf("starting background watcher: %w", startErr)
 	}
 	childPID := cmd.Process.Pid
 	_ = logFile.Close()
 	_ = cmd.Process.Release()
+	return childPID, nil
+}
 
-	if !shouldWaitReady {
-		return childPID, true, nil
-	}
-
-	deadline := time.Now().Add(watchReadyTimeout)
+func waitUntilWatchReady(deps Deps, timeout time.Duration) (int, bool) {
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if st, _, ok := readWatchState(deps); ok && isWatchStateAlive(st, deps) {
-			return st.PID, true, nil
+			return st.PID, true
 		}
 		time.Sleep(watchReadyPollInterval)
 	}
-	logPath, logErr := deps.watchLogFile()
-	if logErr != nil {
-		return childPID, true, fmt.Errorf("background watcher did not become ready (%w)", logErr)
-	}
-	return childPID, true, fmt.Errorf("background watcher did not become ready (check %s)", logPath)
+	return 0, false
 }
 
 // StopBackgroundWatch stops running clipboard watcher.
@@ -1020,6 +1109,10 @@ func StopBackgroundWatch() (isStopped bool, pid int, err error) {
 
 // StopBackgroundWatchWithDeps stops running clipboard watcher using deps.
 func StopBackgroundWatchWithDeps(deps Deps) (isStopped bool, pid int, err error) {
+	return stopBackgroundWatchWithClient(deps, &http.Client{Timeout: watchStopTimeout})
+}
+
+func stopBackgroundWatchWithClient(deps Deps, client *http.Client) (isStopped bool, pid int, err error) {
 	st, statePath, ok := readWatchState(deps)
 	if !ok {
 		if statePath != "" {
@@ -1033,34 +1126,44 @@ func StopBackgroundWatchWithDeps(deps Deps) (isStopped bool, pid int, err error)
 	}
 
 	if st.Port > 0 {
-		client := &http.Client{Timeout: watchStopTimeout}
-		stopURL := fmt.Sprintf("http://127.0.0.1:%d/api/hud/shutdown?token=%s", st.Port, st.Token)
-		req, reqErr := http.NewRequest(http.MethodPost, stopURL, nil)
-		if reqErr == nil {
-			if resp, doErr := client.Do(req); doErr == nil {
-				_ = resp.Body.Close()
-			}
-		}
-
-		deadline := time.Now().Add(watchStopTimeout)
-		for time.Now().Before(deadline) {
-			if !isWatchStateAlive(st, deps) {
-				_ = os.Remove(statePath)
-				return true, st.PID, nil
-			}
-			time.Sleep(watchReadyPollInterval)
+		requestWatchHTTPShutdown(st, client)
+		if waitUntilCondition(watchStopTimeout, func() bool { return !isWatchStateAlive(st, deps) }) {
+			_ = os.Remove(statePath)
+			return true, st.PID, nil
 		}
 	}
 
 	if killErr := terminateWatchPID(st.PID); killErr != nil {
 		return false, st.PID, fmt.Errorf("stopping watcher PID %d: %w", st.PID, killErr)
 	}
-	deadline := time.Now().Add(watchStopTimeout)
-	for time.Now().Before(deadline) && isWatchProcessAlive(st.PID) {
-		time.Sleep(watchReadyPollInterval)
-	}
+	waitUntilCondition(watchStopTimeout, func() bool { return !isWatchProcessAlive(st.PID) })
 	_ = os.Remove(statePath)
 	return true, st.PID, nil
+}
+
+func requestWatchHTTPShutdown(st watchStateFile, client *http.Client) {
+	if client == nil {
+		return
+	}
+	stopURL := buildLocalURL(st.Port, "/api/hud/shutdown", st.Token)
+	req, reqErr := http.NewRequest(http.MethodPost, stopURL, nil)
+	if reqErr != nil {
+		return
+	}
+	if resp, doErr := client.Do(req); doErr == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func waitUntilCondition(timeout time.Duration, check func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return true
+		}
+		time.Sleep(watchReadyPollInterval)
+	}
+	return false
 }
 
 // PrintWatchStatus prints watcher runtime status.

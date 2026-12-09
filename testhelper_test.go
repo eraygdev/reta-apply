@@ -34,20 +34,6 @@ func assertContains(t *testing.T, haystack, needle string) {
 	}
 }
 
-func assertNotContains(t *testing.T, haystack, needle string) {
-	t.Helper()
-	if strings.Contains(haystack, needle) {
-		t.Fatalf("expected NOT to contain %q:\n%s", needle, haystack)
-	}
-}
-
-func assertFileExists(t *testing.T, path string) {
-	t.Helper()
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("expected file %s to exist: %v", path, err)
-	}
-}
-
 func assertFileNotExists(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

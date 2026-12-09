@@ -102,10 +102,6 @@ func findOpenTerminalDirs(_ string) []string {
 	return dirs
 }
 
-func launchSafariHUD(hudWindowConfig) bool {
-	return false
-}
-
 const x11TimestampTimeout = 250 * time.Millisecond
 
 func x11ClipboardTimestamp(ctx context.Context, xclipBin string) (string, bool) {

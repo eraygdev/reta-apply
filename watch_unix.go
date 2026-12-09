@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"syscall"
 )
 
@@ -27,13 +26,6 @@ func isWatchProcessAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
-}
-
-func openLockHandle(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), defaultDirPerm); err != nil {
-		return nil, err
-	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, privateFilePerm)
 }
 
 func tryAcquireFileLock(path string) (*os.File, bool, error) {

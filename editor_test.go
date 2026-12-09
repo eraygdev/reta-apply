@@ -82,11 +82,7 @@ func TestVSCodePathDecodingAndParentCheck(t *testing.T) {
 }
 
 func TestHasStorageOpenedFolder(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	home := setupTestEnv(t)
 
 	proj := filepath.Join(home, "work", "demo")
 	if err := os.MkdirAll(proj, 0o755); err != nil {
@@ -163,5 +159,58 @@ func TestOpenFileInEditorGuardsAndWarnings(t *testing.T) {
 	notRunningOut, err := openFileInEditorWithDeps(runningDeps, root, existing, 0)
 	if err != nil || notRunningOut.OK || !strings.Contains(notRunningOut.Warning, "not running") {
 		t.Fatalf("openFileInEditor(not running) = (%+v, %v)", notRunningOut, err)
+	}
+}
+
+func TestOpenFileInEditorWithInjectedRuntime(t *testing.T) {
+	root := resolveAbs(t.TempDir())
+	target := filepath.Join(root, "app.go")
+
+	var gotReq editorGotoRequest
+	rt := editorRuntime{
+		statFile:  func(string) error { return nil },
+		lookPath:  func(ed string) (string, error) { return "/usr/bin/" + ed, nil },
+		isRunning: func(string) bool { return true },
+		checkVSWorkspace: func(string, string, string) (workspaceState, int) {
+			return stateProjectOpen, 1
+		},
+		runGoto: func(req editorGotoRequest) error {
+			gotReq = req
+			return nil
+		},
+	}
+
+	out, err := openFileInEditorWithRuntime(Deps{}, rt, root, "app.go", 0)
+	if err != nil || !out.OK || gotReq.line != 1 || gotReq.winCount != 1 {
+		t.Fatalf("openFileInEditorWithRuntime(ok) = (%+v, %v, req=%+v)", out, err, gotReq)
+	}
+
+	notOpenRT := rt
+	notOpenRT.checkVSWorkspace = func(string, string, string) (workspaceState, int) {
+		return stateProjectNotOpen, 1
+	}
+	notOpenOut, err := openFileInEditorWithRuntime(Deps{}, notOpenRT, root, target, 12)
+	if err != nil || notOpenOut.OK || !strings.Contains(notOpenOut.Warning, "is not open") {
+		t.Fatalf("openFileInEditorWithRuntime(not open) = (%+v, %v)", notOpenOut, err)
+	}
+}
+
+func TestParseVSCodeStatusOutputAndGotoArgs(t *testing.T) {
+	notRunning, matched, count := parseVSCodeStatusOutput("Visual Studio Code is not running.", "proj")
+	if !notRunning || matched || count != 0 {
+		t.Fatalf("parseVSCodeStatusOutput(not running) = (%v, %v, %d)", notRunning, matched, count)
+	}
+
+	status := "Window (main.go - proj (Workspace))\nWindow (README.md - other)"
+	notRunning, matched, count = parseVSCodeStatusOutput(status, "proj")
+	if notRunning || !matched || count != 2 {
+		t.Fatalf("parseVSCodeStatusOutput(open) = (%v, %v, %d)", notRunning, matched, count)
+	}
+
+	if args := buildEditorGotoArgs("code", "/a/b.go", 9, 1); strings.Join(args, " ") != "--reuse-window --goto /a/b.go:9" {
+		t.Fatalf("buildEditorGotoArgs(code single) = %v", args)
+	}
+	if args := buildEditorGotoArgs("zed", "/a/b.go", 9, 0); strings.Join(args, " ") != "-e /a/b.go:9" {
+		t.Fatalf("buildEditorGotoArgs(zed) = %v", args)
 	}
 }

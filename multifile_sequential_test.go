@@ -144,7 +144,7 @@ Değiştir:
 }
 
 func TestSequentialWriteFileAndPatch(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setupTestEnv(t)
 
 	root := setupApplyWorkspace(t, map[string]string{
 		"editor.go": "package main\n\nfunc existing() {}\n",
@@ -274,7 +274,7 @@ func TestTierClassificationSafeguardsAndMatching(t *testing.T) {
 	})
 
 	t.Run("safeguards weak anchor scope mismatch overlap and multi-insert", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		setupTestEnv(t)
 		root := setupApplyWorkspace(t, map[string]string{
 			"main.go": "package main\n\nfunc handleAuth() error {\n\treturn nil\n}\n\nfunc handleAdmin() error {\n\tprintln(1)\n\treturn errSentinel\n}\n",
 		})

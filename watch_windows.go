@@ -44,13 +44,6 @@ func isWatchProcessAlive(pid int) bool {
 	return isWindowsPIDAlive(pid)
 }
 
-func openLockHandle(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), defaultDirPerm); err != nil {
-		return nil, err
-	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, privateFilePerm)
-}
-
 func tryAcquireFileLock(path string) (*os.File, bool, error) {
 	f, err := openLockHandle(path)
 	if err != nil {
@@ -260,10 +253,6 @@ func findOpenTerminalDirs(termDir string) []string {
 		addDir(cwd)
 	}
 	return dirs
-}
-
-func launchSafariHUD(hudWindowConfig) bool {
-	return false
 }
 
 func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) error {

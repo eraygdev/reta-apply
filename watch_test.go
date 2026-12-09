@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLooksLikeEditMarkdownAndFindRetaRoot(t *testing.T) {
@@ -360,4 +361,61 @@ func TestHUDDismissIgnoresStaleUninitializedBeacon(t *testing.T) {
 	if validRec.Code != http.StatusOK || state.HasActiveHUD {
 		t.Fatalf("matching gen 2 dismiss should close HUD (HasActiveHUD=%v)", state.HasActiveHUD)
 	}
+}
+
+func TestWatchCoordinatorHandleClipboardUpdateIsolated(t *testing.T) {
+	setupTestEnv(t)
+
+	proj := resolveAbs(t.TempDir())
+	writeTestSignature(t, proj)
+	writeTestFile(t, filepath.Join(proj, "main.go"), "package main\nfunc hello() {}\n")
+
+	clipText := "File: `main.go`\nFind:\n```go\nfunc hello() {}\n```\nReplace:\n```go\nfunc hello() { println(1) }\n```\n"
+	nowVal := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	launches := 0
+	var launchedURL string
+
+	deps := Deps{
+		ReadClipboard: func() (string, error) { return clipText, nil },
+		Config: func() RuntimeConfig {
+			return RuntimeConfig{Editor: DefaultEditor, HUDEnabled: true}
+		},
+	}
+	state := &serverState{
+		Token:         "tok",
+		IsWatchMode:   true,
+		HUDSizePreset: hudSizeMedium,
+		Deps:          deps,
+		ShutdownSig:   make(chan struct{}),
+	}
+	wc := &watchCoordinator{
+		state: state,
+		hooks: watchHooks{
+			now:          func() time.Time { return nowVal },
+			findProjects: func(Deps) []string { return []string{proj} },
+			ensureServer: func() (int, error) { return 43210, nil },
+			launchHUD: func(hudURL, _ string, _ Deps) {
+				launches++
+				launchedURL = hudURL
+			},
+		},
+	}
+
+	wc.handleClipboardUpdate(true)
+	if launches != 1 || !strings.Contains(launchedURL, "127.0.0.1:43210/hud?token=tok") {
+		t.Fatalf("first handleClipboardUpdate: launches=%d url=%q", launches, launchedURL)
+	}
+	if state.HUDGeneration != 1 || state.HUDTimerGen != 1 {
+		t.Fatalf("unexpected generations after launch: gen=%d timer=%d", state.HUDGeneration, state.HUDTimerGen)
+	}
+
+	wc.handleClipboardUpdate(true)
+	if launches != 1 || state.HUDTimerGen != 2 {
+		t.Fatalf("active copy within grace should reset timer only: launches=%d timer=%d", launches, state.HUDTimerGen)
+	}
+
+	args := buildChromiumHUDArgs(hudWindowConfig{URL: "http://127.0.0.1:1234/hud", Width: 460, Height: 240, HasPos: true, WinX: 10, WinY: 20}, "/tmp/hud-prof")
+	joined := strings.Join(args, " ")
+	assertContains(t, joined, "--window-position=10,20")
+	assertContains(t, joined, "--user-data-dir=/tmp/hud-prof")
 }

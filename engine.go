@@ -755,6 +755,13 @@ func applyPatchSafeguards(analyzed *AnalyzedOp, op ParsedOp, targetText string, 
 	return shouldForceYellow
 }
 
+func dependencyWarning(authors []string) string {
+	if len(authors) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(authors, ", "), authors[0])
+}
+
 func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	hasVirtual := tracker.virtualModified[in.target.absPath]
 	isVirtualReplaced := tracker.virtualReplaced[in.target.absPath]
@@ -792,9 +799,7 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 			return
 		}
 		if len(vCands) > 0 {
-			depLabel := strings.Join(authors, ", ")
-			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings,
-				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", depLabel, authors[0]))
+			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings, dependencyWarning(authors))
 		}
 		shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
 		applyMatchResults(in.analyzed, matchOutcomeSpec{
@@ -835,9 +840,7 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 				})
 				return
 			}
-			depLabel := strings.Join(authors, ", ")
-			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings,
-				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", depLabel, authors[0]))
+			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings, dependencyWarning(authors))
 			shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
 			applyMatchResults(in.analyzed, matchOutcomeSpec{
 				op:                in.op,
@@ -895,8 +898,7 @@ func analyzeDeleteFileOp(tracker *workspaceTracker, target resolvedTarget, analy
 			fileExists = vState.Exists
 			if len(authors) > 0 {
 				analyzed.DependsOn = append([]string(nil), authors...)
-				analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
-					fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(authors, ", "), authors[0]))
+				analyzed.Warnings = appendUniqueWarning(analyzed.Warnings, dependencyWarning(authors))
 			}
 		}
 	}
@@ -935,8 +937,7 @@ func analyzeWriteFileOp(tracker *workspaceTracker, target resolvedTarget, op Par
 		analyzed.Tier = TierGreen
 		if len(depAuthors) > 0 {
 			analyzed.Tier = TierYellow
-			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
-				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(depAuthors, ", "), depAuthors[0]))
+			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings, dependencyWarning(depAuthors))
 		}
 		analyzed.Score = exactMatchScore
 		analyzed.CanApply = true
@@ -959,8 +960,7 @@ func analyzeWriteFileOp(tracker *workspaceTracker, target resolvedTarget, op Par
 		analyzed.CanApply = true
 		analyzed.Reason = "Overwrite entire existing file."
 		if len(depAuthors) > 0 {
-			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
-				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(depAuthors, ", "), depAuthors[0]))
+			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings, dependencyWarning(depAuthors))
 		}
 		if len(fileText) >= minShrinkWarnBytes && len(normReplace) < len(fileText)/2 {
 			analyzed.Warnings = append(analyzed.Warnings,
@@ -1115,62 +1115,23 @@ func ApplySelectedWithScope(req ApplyRequest) (appliedIDs []string, err error) {
 		return nil, fmt.Errorf("analyzing workspace: %w", err)
 	}
 
-	var toApply []AnalyzedOp
-	affectedPaths := make(map[string]bool)
-
-	for _, op := range analysis.Operations {
-		candIdx, isSelected := req.SelectedIDs[op.ID]
-		if !isSelected || op.Blocked || !op.CanApply {
-			continue
-		}
-		if candIdx >= 0 && candIdx < len(op.Candidates) {
-			op.SelectedIdx = candIdx
-		}
-		toApply = append(toApply, op)
-		affectedPaths[op.AbsPath] = true
-	}
-
+	toApply, affectedPaths := selectApplicableOperations(analysis.Operations, req.SelectedIDs)
 	if len(toApply) == 0 {
 		return nil, nil
 	}
-
-	selectedSet := make(map[string]bool, len(toApply))
-	for _, op := range toApply {
-		selectedSet[op.ID] = true
-	}
-	for _, op := range toApply {
-		for _, depID := range op.DependsOn {
-			if !selectedSet[depID] {
-				return nil, fmt.Errorf("cannot apply %s (%s) without earlier edit %s; apply them together or apply %s first",
-					op.ID, op.FilePath, depID, depID)
-			}
-		}
+	if depErr := validateSelectedDependencies(toApply); depErr != nil {
+		return nil, depErr
 	}
 
-	fileGroups := make(map[string][]AnalyzedOp)
-	var groupOrder []string
-	for _, op := range toApply {
-		if _, seen := fileGroups[op.AbsPath]; !seen {
-			groupOrder = append(groupOrder, op.AbsPath)
-		}
-		fileGroups[op.AbsPath] = append(fileGroups[op.AbsPath], op)
-	}
-
-	// Compute mutations before disk write.
-	mutations := make([]fileMutation, 0, len(groupOrder))
-	for _, absPath := range groupOrder {
-		mut, prepErr := prepareFileMutation(absPath, fileGroups[absPath])
-		if prepErr != nil {
-			return nil, fmt.Errorf("patching %s: %w", absPath, prepErr)
-		}
-		mutations = append(mutations, mut)
+	mutations, prepErr := prepareGroupedMutations(toApply)
+	if prepErr != nil {
+		return nil, prepErr
 	}
 
 	snapshots, err := captureBeforeSnapshots(req.Root, affectedPaths)
 	if err != nil {
 		return nil, fmt.Errorf("capturing undo snapshot: %w", err)
 	}
-
 	if writeErr := commitFileMutations(mutations); writeErr != nil {
 		if rbErr := rollbackBeforeSnapshots(snapshots); rbErr != nil {
 			return nil, errors.Join(writeErr, fmt.Errorf("rollback failed: %w", rbErr))
@@ -1184,25 +1145,84 @@ func ApplySelectedWithScope(req ApplyRequest) (appliedIDs []string, err error) {
 	if capErr := captureAfterSnapshots(snapshots); capErr != nil {
 		return appliedIDs, fmt.Errorf("capturing redo snapshot: %w", capErr)
 	}
+	if recErr := recordAppliedUndoSteps(normScope, req.Root, appliedIDs, snapshots, req.Deps); recErr != nil {
+		return appliedIDs, recErr
+	}
+	return appliedIDs, nil
+}
 
+func selectApplicableOperations(ops []AnalyzedOp, selectedIDs map[string]int) ([]AnalyzedOp, map[string]bool) {
+	var toApply []AnalyzedOp
+	affectedPaths := make(map[string]bool)
+	for _, op := range ops {
+		candIdx, isSelected := selectedIDs[op.ID]
+		if !isSelected || op.Blocked || !op.CanApply {
+			continue
+		}
+		if candIdx >= 0 && candIdx < len(op.Candidates) {
+			op.SelectedIdx = candIdx
+		}
+		toApply = append(toApply, op)
+		affectedPaths[op.AbsPath] = true
+	}
+	return toApply, affectedPaths
+}
+
+func validateSelectedDependencies(toApply []AnalyzedOp) error {
+	selectedSet := make(map[string]bool, len(toApply))
+	for _, op := range toApply {
+		selectedSet[op.ID] = true
+	}
+	for _, op := range toApply {
+		for _, depID := range op.DependsOn {
+			if !selectedSet[depID] {
+				return fmt.Errorf("cannot apply %s (%s) without earlier edit %s; apply them together or apply %s first",
+					op.ID, op.FilePath, depID, depID)
+			}
+		}
+	}
+	return nil
+}
+
+func prepareGroupedMutations(toApply []AnalyzedOp) ([]fileMutation, error) {
+	fileGroups := make(map[string][]AnalyzedOp)
+	var groupOrder []string
+	for _, op := range toApply {
+		if _, seen := fileGroups[op.AbsPath]; !seen {
+			groupOrder = append(groupOrder, op.AbsPath)
+		}
+		fileGroups[op.AbsPath] = append(fileGroups[op.AbsPath], op)
+	}
+
+	mutations := make([]fileMutation, 0, len(groupOrder))
+	for _, absPath := range groupOrder {
+		mut, prepErr := prepareFileMutation(absPath, fileGroups[absPath])
+		if prepErr != nil {
+			return nil, fmt.Errorf("patching %s: %w", absPath, prepErr)
+		}
+		mutations = append(mutations, mut)
+	}
+	return mutations, nil
+}
+
+func recordAppliedUndoSteps(normScope, root string, appliedIDs []string, snapshots []*undoFileSnapshot, deps Deps) error {
 	stepID, stepErr := generateStepID()
 	if stepErr != nil {
-		return appliedIDs, stepErr
+		return stepErr
 	}
 	if normScope != ScopeGlobal {
 		if err := recordStepInScope(stepRecordInput{
-			scope: normScope, root: req.Root, stepID: stepID, appliedIDs: appliedIDs, snapshots: snapshots, deps: req.Deps,
+			scope: normScope, root: root, stepID: stepID, appliedIDs: appliedIDs, snapshots: snapshots, deps: deps,
 		}); err != nil {
-			return appliedIDs, fmt.Errorf("saving %s undo history: %w", normScope, err)
+			return fmt.Errorf("saving %s undo history: %w", normScope, err)
 		}
 	}
 	if err := recordStepInScope(stepRecordInput{
-		scope: ScopeGlobal, root: req.Root, stepID: stepID, appliedIDs: appliedIDs, snapshots: snapshots, deps: req.Deps,
+		scope: ScopeGlobal, root: root, stepID: stepID, appliedIDs: appliedIDs, snapshots: snapshots, deps: deps,
 	}); err != nil {
-		return appliedIDs, fmt.Errorf("saving global undo history: %w", err)
+		return fmt.Errorf("saving global undo history: %w", err)
 	}
-
-	return appliedIDs, nil
+	return nil
 }
 
 func buildWorkspaceIndex(root string) (*workspaceIndex, error) {
@@ -1427,10 +1447,7 @@ func selectSequentialCandidateIdx(cands []MatchCandidate, prev MatchCandidate) i
 	bestScopeMatch := false
 	for i, c := range cands {
 		isScopeMatch := prev.ScopeName != "" && scopeNamesEqual(c.ScopeName, prev.ScopeName)
-		dist := c.StartLine - prev.StartLine
-		if dist < 0 {
-			dist = -dist
-		}
+		dist := absInt(c.StartLine - prev.StartLine)
 		if (isScopeMatch && !bestScopeMatch) || (isScopeMatch == bestScopeMatch && dist < bestDist) {
 			bestIdx = i
 			bestDist = dist

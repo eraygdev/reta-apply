@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ const (
 	utf8BOM          = "\xef\xbb\xbf"
 	binaryProbeLimit = 4096
 	privateFilePerm  = 0o600
+	loopbackHost     = "127.0.0.1"
 )
 
 var envTemplateFiles = map[string]bool{
@@ -279,6 +281,13 @@ func resolveExistingAncestor(absPath string) (string, error) {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+func buildLocalURL(port int, routePath, token string) string {
+	if !strings.HasPrefix(routePath, "/") {
+		routePath = "/" + routePath
+	}
+	return fmt.Sprintf("http://%s:%d%s?token=%s", loopbackHost, port, routePath, url.QueryEscape(token))
 }
 
 func displayPath(rawPath string) string {

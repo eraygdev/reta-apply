@@ -321,61 +321,43 @@ function confirmHUDForceApply() {
 
 function handleHUDApply() {
   if (hudBusy || !hudAnalysis) return;
-  var plan = window.RetaApplyCommon.collectTierApplyPlan(
-    hudAnalysis.operations,
-    hudAppliedMap,
-    hudTiers,
-    null,
-  );
-
-  if (Object.keys(plan.targets).length === 0) {
-    if (hudTiers.red && plan.blockedRedCount > 0) {
-      showHUDToast("Blocked Red items cannot be auto-applied.", "warn");
-    } else {
-      showHUDToast("No ready operations in selected tiers.", "warn");
-    }
-    return;
-  }
-
-  if (hudTiers.red && plan.redOps.length > 0) {
-    openHUDForceModal(
-      plan.targets,
-      plan.redOps,
-      plan.nonRedCount,
-      plan.blockedRedCount,
-    );
-    return;
-  }
-
-  executeHUDApply(plan.targets);
+  window.RetaApplyCommon.runTierApplyPlan({
+    operations: hudAnalysis.operations,
+    appliedMap: hudAppliedMap,
+    activeTiers: hudTiers,
+    selectedCand: null,
+    blockedMsg: "Blocked Red items cannot be auto-applied.",
+    emptyMsg: "No ready operations in selected tiers.",
+    onWarn: function (msg) {
+      showHUDToast(msg, "warn");
+    },
+    onForce: function (plan) {
+      openHUDForceModal(
+        plan.targets,
+        plan.redOps,
+        plan.nonRedCount,
+        plan.blockedRedCount,
+      );
+    },
+    onExecute: executeHUDApply,
+  });
 }
 
 function executeHUDApply(selected) {
   hudBusy = true;
   renderHUD();
-  hudFetch("/api/apply", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ selected: selected, scope: "hud" }),
+  window.RetaApplyCommon.submitApply({
+    token: token,
+    selected: selected,
+    scope: "hud",
+    appliedMap: hudAppliedMap,
   })
-    .then(function (response) {
-      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        hudAppliedMap,
-        response.applied_ids,
-        false,
-        null,
-      );
-      hudAnalysis = response.analysis;
+    .then(function (result) {
+      hudAppliedMap = result.appliedMap;
+      hudAnalysis = result.response.analysis;
       hudBusy = false;
       renderHUD();
-      if (response.warning) {
-        showHUDToast(
-          "Applied " + response.applied_count + " change(s) with warning: " + response.warning,
-          "warn",
-        );
-      } else {
-        showHUDToast("Applied " + response.applied_count + " change(s).", "ok");
-      }
+      showHUDToast(result.toast.message, result.toast.variant);
     })
     .catch(function (err) {
       hudBusy = false;
@@ -384,60 +366,36 @@ function executeHUDApply(selected) {
     });
 }
 
-function undoHUD() {
+function runHUDHistoryAction(action, errPrefix) {
   if (hudBusy) return;
   hudBusy = true;
   renderHUD();
-  hudFetch("/api/undo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scope: "hud" }),
+  window.RetaApplyCommon.submitHistoryStep({
+    token: token,
+    action: action,
+    scope: "hud",
+    appliedMap: hudAppliedMap,
   })
-    .then(function (response) {
-      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        hudAppliedMap,
-        response.undone_ids,
-        true,
-        null,
-      );
-      hudAnalysis = response.analysis;
+    .then(function (result) {
+      hudAppliedMap = result.appliedMap;
+      hudAnalysis = result.response.analysis;
       hudBusy = false;
       renderHUD();
-      showHUDToast("Restored " + response.restored_count + " file(s).", "ok");
+      showHUDToast(result.toast.message, result.toast.variant);
     })
     .catch(function (err) {
       hudBusy = false;
       renderHUD();
-      showHUDToast("Undo failed: " + err.message, "err");
+      showHUDToast(errPrefix + ": " + err.message, "err");
     });
 }
 
+function undoHUD() {
+  runHUDHistoryAction("undo", "Undo failed");
+}
+
 function redoHUD() {
-  if (hudBusy) return;
-  hudBusy = true;
-  renderHUD();
-  hudFetch("/api/redo", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scope: "hud" }),
-  })
-    .then(function (response) {
-      hudAppliedMap = window.RetaApplyCommon.applyHistoryDelta(
-        hudAppliedMap,
-        response.redone_ids,
-        false,
-        null,
-      );
-      hudAnalysis = response.analysis;
-      hudBusy = false;
-      renderHUD();
-      showHUDToast("Re-applied " + response.reapplied_count + " file(s).", "ok");
-    })
-    .catch(function (err) {
-      hudBusy = false;
-      renderHUD();
-      showHUDToast("Redo failed: " + err.message, "err");
-    });
+  runHUDHistoryAction("redo", "Redo failed");
 }
 
 function openFullUI() {
