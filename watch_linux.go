@@ -4,6 +4,7 @@ package apply
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -71,11 +72,16 @@ func findOpenTerminalDirs(_ string) []string {
 	}
 	seen := make(map[string]bool)
 	var dirs []string
+	selfPID := os.Getpid()
+	vscodeRunning := [3]bool{}
+	vscodeEditors := [3]string{DefaultEditor, editorCodeInsiders, editorCursor}
+
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		if _, convErr := strconv.Atoi(entry.Name()); convErr != nil {
+		pid, convErr := strconv.Atoi(entry.Name())
+		if convErr != nil {
 			continue
 		}
 		commRaw, commErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
@@ -83,20 +89,41 @@ func findOpenTerminalDirs(_ string) []string {
 			continue
 		}
 		comm := strings.ToLower(strings.TrimSpace(string(commRaw)))
-		if !watchedShellNames[comm] {
+		if watchedShellNames[comm] {
+			if cwd, linkErr := os.Readlink(filepath.Join("/proc", entry.Name(), "cwd")); linkErr == nil && cwd != "" && !seen[cwd] {
+				seen[cwd] = true
+				dirs = append(dirs, cwd)
+			}
 			continue
 		}
-		cwd, linkErr := os.Readlink(filepath.Join("/proc", entry.Name(), "cwd"))
-		if linkErr != nil || cwd == "" || seen[cwd] {
+		if pid == selfPID || (vscodeRunning[0] && vscodeRunning[1] && vscodeRunning[2]) {
 			continue
 		}
-		seen[cwd] = true
-		dirs = append(dirs, cwd)
+		hasUnmatched := false
+		for idx, ed := range vscodeEditors {
+			if vscodeRunning[idx] {
+				continue
+			}
+			if matchesLinuxEditor(ed, comm, "") {
+				vscodeRunning[idx] = true
+			} else {
+				hasUnmatched = true
+			}
+		}
+		if hasUnmatched {
+			if cmdBytes, cmdErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline")); cmdErr == nil {
+				cmdline := strings.ToLower(string(bytes.ReplaceAll(cmdBytes, []byte{0}, []byte{' '})))
+				for idx, ed := range vscodeEditors {
+					if !vscodeRunning[idx] && matchesLinuxEditor(ed, comm, cmdline) {
+						vscodeRunning[idx] = true
+					}
+				}
+			}
+		}
 	}
-	for _, d := range openVSCodeWorkspaceDirs() {
-		if d != "" && !seen[d] {
-			seen[d] = true
-			dirs = append(dirs, d)
+	for idx, ed := range vscodeEditors {
+		if vscodeRunning[idx] {
+			dirs = appendVSCodeStorageDirs(ed, seen, dirs)
 		}
 	}
 	return dirs

@@ -1302,34 +1302,33 @@ func extractFilePathsFromLine(line string) ([]string, bool) {
 	if trimmed == "" {
 		return nil, false
 	}
-	isWriteHint := writeFileIntentRE.MatchString(trimmed)
 	if paths := extractHeadingFilePaths(trimmed); len(paths) > 0 {
-		return paths, isWriteHint
+		return paths, writeFileIntentRE.MatchString(trimmed)
 	}
 	if classifyLabel(trimmed) != "" {
 		return nil, false
 	}
 	if m := explicitLabelRE.FindStringSubmatch(trimmed); len(m) == 2 {
 		if paths := pickPathCandidates(m[1], true); len(paths) > 0 {
-			return paths, isWriteHint
+			return paths, writeFileIntentRE.MatchString(trimmed)
 		}
 	}
 	if m := actionVerbLineRE.FindStringSubmatch(trimmed); len(m) == 2 {
 		if paths := pickPathCandidates(m[1], false); len(paths) > 0 {
-			return paths, isWriteHint
+			return paths, writeFileIntentRE.MatchString(trimmed)
 		}
 	}
 	if m := bareFileColonRE.FindStringSubmatch(trimmed); len(m) == 2 && looksLikePath(m[1]) {
-		return []string{cleanCandidatePath(m[1])}, isWriteHint
+		return []string{cleanCandidatePath(m[1])}, writeFileIntentRE.MatchString(trimmed)
 	}
 	if bare := extractBareStrongPath(trimmed); bare != "" {
-		return []string{bare}, isWriteHint
+		return []string{bare}, writeFileIntentRE.MatchString(trimmed)
 	}
 	if len(trimmed) <= maxDirectiveLineLen {
 		stripped := strings.TrimRight(strings.TrimSpace(trimmed), "*_ ")
 		if m := markdownLinkRE.FindStringSubmatch(stripped); len(m) == 2 && isStrongFilePath(m[1]) {
 			if strings.HasSuffix(stripped, ":") || strings.HasSuffix(stripped, "：") || stripped == m[0] {
-				return []string{cleanCandidatePath(m[1])}, isWriteHint
+				return []string{cleanCandidatePath(m[1])}, writeFileIntentRE.MatchString(trimmed)
 			}
 		}
 		var btStrong []string
@@ -1348,11 +1347,11 @@ func extractFilePathsFromLine(line string) ([]string, bool) {
 			if strings.HasSuffix(trimmed, ":") || strings.HasSuffix(trimmed, "：") ||
 				hasShortBacktickPrefix(trimmed, btStrong[0]) ||
 				hasLocationDirectivePrefix(norm) {
-				return btStrong, isWriteHint
+				return btStrong, writeFileIntentRE.MatchString(trimmed)
 			}
 		} else if len(btStrong) > 1 {
 			if strings.HasSuffix(trimmed, ":") || strings.HasSuffix(trimmed, "：") || isPathOnlyConnectorLine(trimmed) {
-				return btStrong, isWriteHint
+				return btStrong, writeFileIntentRE.MatchString(trimmed)
 			}
 		}
 	}

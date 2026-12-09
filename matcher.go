@@ -3,6 +3,7 @@ package apply
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -46,7 +47,7 @@ const (
 )
 
 type matchedCandidatesInput struct {
-	req        matchRequest
+	req        *matchRequest
 	scopeHint  string
 	candidates []MatchCandidate
 	score      int
@@ -95,12 +96,50 @@ type lexToken struct {
 }
 
 type matchRequest struct {
-	fileText string
-	findText string
-	repText  string
-	kind     OpKind
-	lang     string
-	spans    []lineSpan
+	fileText       string
+	findText       string
+	repText        string
+	kind           OpKind
+	lang           string
+	spans          []lineSpan
+	fileTokens     []lexToken
+	hasFileTokens  bool
+	fileCodeTokens []lexToken
+	hasCodeTokens  bool
+	fileIndentUnit string
+	hasIndentUnit  bool
+	normFileLines  []string
+}
+
+func (r *matchRequest) getFileTokens() []lexToken {
+	if !r.hasFileTokens {
+		r.fileTokens = tokenizeForLang(r.fileText, r.lang)
+		r.hasFileTokens = true
+	}
+	return r.fileTokens
+}
+
+func (r *matchRequest) getFileCodeTokens() []lexToken {
+	if !r.hasCodeTokens {
+		r.fileCodeTokens = filterCodeTokens(r.getFileTokens())
+		r.hasCodeTokens = true
+	}
+	return r.fileCodeTokens
+}
+
+func (r *matchRequest) getFileIndentUnit() string {
+	if !r.hasIndentUnit {
+		r.fileIndentUnit = inferSpanIndentUnit(r.spans)
+		r.hasIndentUnit = true
+	}
+	return r.fileIndentUnit
+}
+
+func (r *matchRequest) getNormFileLines() []string {
+	if r.normFileLines == nil && len(r.spans) > 0 {
+		r.normFileLines = normalizeSpansForFuzzy(r.spans)
+	}
+	return r.normFileLines
 }
 
 type candidateInput struct {
@@ -196,7 +235,7 @@ func prioritizeByScope(candidates []MatchCandidate, scopeHint string) []MatchCan
 	return append(preferred, rest...)
 }
 
-func findDirectMatches(req matchRequest) ([]MatchCandidate, int, MatchMethod, string) {
+func findDirectMatches(req *matchRequest) ([]MatchCandidate, int, MatchMethod, string) {
 	if candidates := findExactMatches(req); len(candidates) > 0 {
 		return candidates, exactMatchScore, MethodExact, "Exact match."
 	}
@@ -217,6 +256,14 @@ func findDirectMatches(req matchRequest) ([]MatchCandidate, int, MatchMethod, st
 
 // LocateMatches finds scored candidate spans.
 func LocateMatches(fileText string, op ParsedOp) ([]MatchCandidate, int, MatchMethod, string) {
+	return locateMatches(fileText, op, true)
+}
+
+func locateDirectOrAppliedMatches(fileText string, op ParsedOp) ([]MatchCandidate, int, MatchMethod, string) {
+	return locateMatches(fileText, op, false)
+}
+
+func locateMatches(fileText string, op ParsedOp, allowFuzzy bool) ([]MatchCandidate, int, MatchMethod, string) {
 	fileNorm := normalizeText(fileText)
 	findNorm := normalizeText(op.Find)
 	repNorm := normalizeText(op.Replace)
@@ -234,16 +281,18 @@ func LocateMatches(fileText string, op ParsedOp) ([]MatchCandidate, int, MatchMe
 		spans:    splitLineSpans(fileNorm),
 	}
 
-	if candidates, score, method, reason := findDirectMatches(req); len(candidates) > 0 {
+	if candidates, score, method, reason := findDirectMatches(&req); len(candidates) > 0 {
 		return resolveMatchedCandidates(matchedCandidatesInput{
-			req: req, scopeHint: op.ScopeHint, candidates: candidates, score: score, method: method, reason: reason,
+			req: &req, scopeHint: op.ScopeHint, candidates: candidates, score: score, method: method, reason: reason,
 		})
 	}
-	if candidates, score, ok := findAlreadyAppliedMatches(req); ok {
+	if candidates, score, ok := findAlreadyAppliedMatches(&req); ok {
 		return prioritizeByScope(candidates, op.ScopeHint), score, MethodAlreadyApplied, "Already applied in target file."
 	}
-	if candidates, fuzzyReason := findFuzzyMatches(req, op.ScopeHint); len(candidates) > 0 {
-		return candidates, candidates[0].Score, MethodFuzzy, fuzzyReason
+	if allowFuzzy {
+		if candidates, fuzzyReason := findFuzzyMatches(&req, op.ScopeHint); len(candidates) > 0 {
+			return candidates, candidates[0].Score, MethodFuzzy, fuzzyReason
+		}
 	}
 	return nil, 0, MethodNone, "No matching code found in target file."
 }
@@ -290,19 +339,33 @@ func markCandidatesAlreadyApplied(candidates []MatchCandidate, score int) []Matc
 	return candidates
 }
 
-func matchReplaceCandidates(req matchRequest) ([]MatchCandidate, int) {
+func matchReplaceCandidates(req *matchRequest) ([]MatchCandidate, int) {
 	if strings.TrimSpace(req.repText) == "" {
 		return nil, 0
 	}
 	repReq := matchRequest{
-		fileText: req.fileText,
-		findText: req.repText,
-		repText:  req.repText,
-		kind:     OpReplace,
-		lang:     req.lang,
-		spans:    req.spans,
+		fileText:       req.fileText,
+		findText:       req.repText,
+		repText:        req.repText,
+		kind:           OpReplace,
+		lang:           req.lang,
+		spans:          req.spans,
+		fileTokens:     req.fileTokens,
+		hasFileTokens:  req.hasFileTokens,
+		fileCodeTokens: req.fileCodeTokens,
+		hasCodeTokens:  req.hasCodeTokens,
+		fileIndentUnit: req.fileIndentUnit,
+		hasIndentUnit:  req.hasIndentUnit,
+		normFileLines:  req.normFileLines,
 	}
-	cands, score, _, _ := findDirectMatches(repReq)
+	cands, score, _, _ := findDirectMatches(&repReq)
+	req.fileTokens = repReq.fileTokens
+	req.hasFileTokens = repReq.hasFileTokens
+	req.fileCodeTokens = repReq.fileCodeTokens
+	req.hasCodeTokens = repReq.hasCodeTokens
+	req.fileIndentUnit = repReq.fileIndentUnit
+	req.hasIndentUnit = repReq.hasIndentUnit
+	req.normFileLines = repReq.normFileLines
 	return cands, score
 }
 
@@ -310,7 +373,7 @@ func candidatesOverlap(a, b MatchCandidate) bool {
 	return a.StartByte < b.EndByte && b.StartByte < a.EndByte
 }
 
-func filterAppliedOverlap(req matchRequest, findCands []MatchCandidate) (remaining []MatchCandidate, appliedCands []MatchCandidate, appliedScore int) {
+func filterAppliedOverlap(req *matchRequest, findCands []MatchCandidate) (remaining []MatchCandidate, appliedCands []MatchCandidate, appliedScore int) {
 	if (req.kind != OpReplace && req.kind != OpReplaceAll) || len(findCands) == 0 {
 		return findCands, nil, 0
 	}
@@ -338,7 +401,7 @@ func filterAppliedOverlap(req matchRequest, findCands []MatchCandidate) (remaini
 	return remaining, appliedCands, repScore
 }
 
-func findAlreadyAppliedMatches(req matchRequest) ([]MatchCandidate, int, bool) {
+func findAlreadyAppliedMatches(req *matchRequest) ([]MatchCandidate, int, bool) {
 	if req.kind != OpReplace && req.kind != OpReplaceAll {
 		return nil, 0, false
 	}
@@ -357,7 +420,7 @@ func findAlreadyAppliedMatches(req matchRequest) ([]MatchCandidate, int, bool) {
 	return markCandidatesAlreadyApplied(cands, score), score, true
 }
 
-func isInsertAlreadyApplied(req matchRequest, candidates []MatchCandidate) bool {
+func isInsertAlreadyApplied(req *matchRequest, candidates []MatchCandidate) bool {
 	if (req.kind != OpInsertBefore && req.kind != OpInsertAfter) || len(candidates) == 0 {
 		return false
 	}
@@ -381,7 +444,7 @@ func isInsertAlreadyApplied(req matchRequest, candidates []MatchCandidate) bool 
 	return true
 }
 
-func hasInsertedLinesBefore(req matchRequest, cand MatchCandidate, dedentedRep []string) bool {
+func hasInsertedLinesBefore(req *matchRequest, cand MatchCandidate, dedentedRep []string) bool {
 	endSpan := cand.StartLine - 1
 	if endSpan < len(dedentedRep) || endSpan >= len(req.spans) {
 		return false
@@ -401,7 +464,7 @@ func hasInsertedLinesBefore(req matchRequest, cand MatchCandidate, dedentedRep [
 	return false
 }
 
-func hasInsertedLinesAfter(req matchRequest, cand MatchCandidate, dedentedRep []string) bool {
+func hasInsertedLinesAfter(req *matchRequest, cand MatchCandidate, dedentedRep []string) bool {
 	startSpan := cand.EndLine
 	if startSpan < 1 || startSpan-1 >= len(req.spans) || startSpan+len(dedentedRep) > len(req.spans) {
 		return false
@@ -620,7 +683,7 @@ func splitLineSpans(text string) []lineSpan {
 	if text == "" {
 		return nil
 	}
-	var spans []lineSpan
+	spans := make([]lineSpan, 0, strings.Count(text, "\n")+1)
 	start := 0
 	for i := 0; i < len(text); i++ {
 		if text[i] == '\n' {
@@ -633,13 +696,14 @@ func splitLineSpans(text string) []lineSpan {
 }
 
 func byteOffsetToLine(spans []lineSpan, offset int) int {
-	for i, sp := range spans {
-		if offset <= sp.EndByte {
-			return i + 1
-		}
-	}
 	if len(spans) == 0 {
 		return 1
+	}
+	idx := sort.Search(len(spans), func(i int) bool {
+		return offset <= spans[i].EndByte
+	})
+	if idx < len(spans) {
+		return idx + 1
 	}
 	return len(spans)
 }
@@ -713,7 +777,7 @@ func buildContextLines(spans []lineSpan, fromIdx, toIdx int) []DiffLine {
 	return lines
 }
 
-func isWholeLineAnchor(req matchRequest, startByte, endByte int) (startLn, endLn, lineStart, lineEnd int, ok bool) {
+func isWholeLineAnchor(req *matchRequest, startByte, endByte int) (startLn, endLn, lineStart, lineEnd int, ok bool) {
 	if len(req.spans) == 0 {
 		return 0, 0, 0, 0, false
 	}
@@ -780,7 +844,7 @@ func newMatchCandidate(in candidateInput) MatchCandidate {
 	return cand
 }
 
-func findExactMatches(req matchRequest) []MatchCandidate {
+func findExactMatches(req *matchRequest) []MatchCandidate {
 	var candidates []MatchCandidate
 	step := maxInt(1, len(req.findText))
 	isInsert := req.kind == OpInsertBefore || req.kind == OpInsertAfter
@@ -1013,18 +1077,73 @@ func reindentTextWithUnit(spec reindentUnitSpec) string {
 	return strings.Join(lines, "\n")
 }
 
-func findIndentMatches(req matchRequest) []MatchCandidate {
+func firstNonEmptyLineIdx(lines []string) int {
+	for i, line := range lines {
+		if line != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+func isIndentOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func windowMatchesDedented(window []lineSpan, dedentedFind []string, anchorIdx int) (string, bool) {
+	if anchorIdx < 0 {
+		for _, sp := range window {
+			if strings.TrimSpace(sp.Text) != "" {
+				return "", false
+			}
+		}
+		return "", true
+	}
+	anchorTrimmed := strings.TrimRight(window[anchorIdx].Text, " \t")
+	anchorTarget := dedentedFind[anchorIdx]
+	if !strings.HasSuffix(anchorTrimmed, anchorTarget) {
+		return "", false
+	}
+	winIndent := anchorTrimmed[:len(anchorTrimmed)-len(anchorTarget)]
+	if !isIndentOnly(winIndent) {
+		return "", false
+	}
+	for k, sp := range window {
+		target := dedentedFind[k]
+		if target == "" {
+			if strings.TrimSpace(sp.Text) != "" {
+				return "", false
+			}
+			continue
+		}
+		trimmed := strings.TrimRight(sp.Text, " \t")
+		if len(trimmed) != len(winIndent)+len(target) ||
+			!strings.HasPrefix(trimmed, winIndent) ||
+			trimmed[len(winIndent):] != target {
+			return "", false
+		}
+	}
+	return winIndent, true
+}
+
+func findIndentMatches(req *matchRequest) []MatchCandidate {
 	rawFind := trimOuterBlankLines(strings.Split(req.findText, "\n"))
 	if len(rawFind) == 0 || len(req.spans) < len(rawFind) {
 		return nil
 	}
 	dedentedFind, findIndent := dedentLines(rawFind)
+	anchorIdx := firstNonEmptyLineIdx(dedentedFind)
 
 	var candidates []MatchCandidate
 	winLen := len(dedentedFind)
 	for i := 0; i <= len(req.spans)-winLen; i++ {
-		dedentedWin, winIndent := dedentWindow(req.spans[i : i+winLen])
-		if !linesEqual(dedentedWin, dedentedFind) {
+		winIndent, ok := windowMatchesDedented(req.spans[i:i+winLen], dedentedFind, anchorIdx)
+		if !ok {
 			continue
 		}
 		startByte := req.spans[i].StartByte
@@ -1048,7 +1167,7 @@ func findIndentMatches(req matchRequest) []MatchCandidate {
 	}
 
 	findUnit := inferIndentUnit(dedentedFind)
-	if findUnit == "" {
+	if findUnit == "" || anchorIdx < 0 {
 		return nil
 	}
 	findDepths, findContents, ok := normalizeLinesByIndentUnit(dedentedFind, findUnit)
@@ -1057,6 +1176,22 @@ func findIndentMatches(req matchRequest) []MatchCandidate {
 	}
 
 	for i := 0; i <= len(req.spans)-winLen; i++ {
+		if strings.Trim(req.spans[i+anchorIdx].Text, " \t") != findContents[anchorIdx] {
+			continue
+		}
+		isContentMatch := true
+		for k := 0; k < winLen; k++ {
+			if k == anchorIdx {
+				continue
+			}
+			if strings.Trim(req.spans[i+k].Text, " \t") != findContents[k] {
+				isContentMatch = false
+				break
+			}
+		}
+		if !isContentMatch {
+			continue
+		}
 		dedentedWin, winIndent := dedentWindow(req.spans[i : i+winLen])
 		winUnit := inferIndentUnit(dedentedWin)
 		if winUnit == "" {
@@ -1085,7 +1220,7 @@ func findIndentMatches(req matchRequest) []MatchCandidate {
 	return candidates
 }
 
-func findBlankTolerantIndentMatches(req matchRequest) []MatchCandidate {
+func findBlankTolerantIndentMatches(req *matchRequest) []MatchCandidate {
 	rawFind := trimOuterBlankLines(strings.Split(req.findText, "\n"))
 	nonEmptyFind := filterNonEmptyLines(rawFind)
 	hasFindBlanks := len(rawFind) != len(nonEmptyFind)
@@ -1095,11 +1230,15 @@ func findBlankTolerantIndentMatches(req matchRequest) []MatchCandidate {
 	dedentedFind, findIndent := dedentLines(nonEmptyFind)
 	findUnit := inferIndentUnit(dedentedFind)
 	findDepths, findContents, hasUnit := normalizeLinesByIndentUnit(dedentedFind, findUnit)
+	firstFindTrimmed := strings.Trim(dedentedFind[0], " \t")
 
 	var candidates []MatchCandidate
 	maxSpan := len(nonEmptyFind) + fuzzyWindowDelta*2
 	for i := 0; i < len(req.spans); i++ {
 		if strings.TrimSpace(req.spans[i].Text) == "" {
+			continue
+		}
+		if strings.Trim(req.spans[i].Text, " \t") != firstFindTrimmed {
 			continue
 		}
 		collected := make([]lineSpan, 0, len(nonEmptyFind))
@@ -1469,7 +1608,7 @@ func filterCodeTokens(tokens []lexToken) []lexToken {
 	return out
 }
 
-func matchTokenSequence(req matchRequest, needle, haystack []lexToken, score int, method MatchMethod) []MatchCandidate {
+func matchTokenSequence(req *matchRequest, needle, haystack []lexToken, score int, method MatchMethod) []MatchCandidate {
 	if len(needle) < minTokenMatchCount || len(haystack) < len(needle) {
 		return nil
 	}
@@ -1477,7 +1616,7 @@ func matchTokenSequence(req matchRequest, needle, haystack []lexToken, score int
 	rawFind := trimOuterBlankLines(strings.Split(req.findText, "\n"))
 	dedentedFind, findIndent := dedentLines(rawFind)
 	findUnit := inferIndentUnit(dedentedFind)
-	fileUnit := inferSpanIndentUnit(req.spans)
+	fileUnit := req.getFileIndentUnit()
 
 	var candidates []MatchCandidate
 	needleLen := len(needle)
@@ -1522,15 +1661,15 @@ func matchTokenSequence(req matchRequest, needle, haystack []lexToken, score int
 	return candidates
 }
 
-func findTokenFormatMatches(req matchRequest) []MatchCandidate {
+func findTokenFormatMatches(req *matchRequest) []MatchCandidate {
 	needle := tokenizeForLang(req.findText, req.lang)
-	haystack := tokenizeForLang(req.fileText, req.lang)
+	haystack := req.getFileTokens()
 	return matchTokenSequence(req, needle, haystack, tokenFormatScore, MethodTokenFormat)
 }
 
-func findCodeTokenMatches(req matchRequest) []MatchCandidate {
+func findCodeTokenMatches(req *matchRequest) []MatchCandidate {
 	needle := filterCodeTokens(tokenizeForLang(req.findText, req.lang))
-	haystack := filterCodeTokens(tokenizeForLang(req.fileText, req.lang))
+	haystack := req.getFileCodeTokens()
 	return matchTokenSequence(req, needle, haystack, codeTokenFormatScore, MethodCodeTokens)
 }
 
@@ -1719,17 +1858,17 @@ func adjustFuzzyScoreWithTokens(findTokens []lexToken, winText, lang string, bas
 	return blended, hasSemanticGap
 }
 
-func findFuzzyMatches(req matchRequest, scopeHint string) ([]MatchCandidate, string) {
+func findFuzzyMatches(req *matchRequest, scopeHint string) ([]MatchCandidate, string) {
 	rawFind := trimOuterBlankLines(strings.Split(req.findText, "\n"))
 	if len(rawFind) == 0 || len(req.spans) == 0 {
 		return nil, ""
 	}
 	dedentedFind, findIndent := dedentLines(rawFind)
 	findUnit := inferIndentUnit(dedentedFind)
-	fileUnit := inferSpanIndentUnit(req.spans)
+	fileUnit := req.getFileIndentUnit()
 
 	normFind := normalizeLinesForFuzzy(rawFind)
-	normFile := normalizeSpansForFuzzy(req.spans)
+	normFile := req.getNormFileLines()
 
 	minWin := maxInt(1, len(normFind)-fuzzyWindowDelta)
 	maxWin := minInt(len(req.spans), len(normFind)+fuzzyWindowDelta)
@@ -1843,6 +1982,68 @@ func canMeetFuzzyMinBound(winNonEmpty, findNonEmpty, winChars, findChars int) bo
 	return bound >= minFuzzyScore
 }
 
+type bigramMatcher struct {
+	findStr    string
+	bigramIDs  map[string]int
+	findCounts []int
+	remCounts  []int
+}
+
+func newBigramMatcher(findStr string) *bigramMatcher {
+	m := &bigramMatcher{findStr: findStr}
+	if len(findStr) < minBigramLen {
+		return m
+	}
+	m.bigramIDs = make(map[string]int, len(findStr))
+	for i := 0; i < len(findStr)-1; i++ {
+		bg := findStr[i : i+2]
+		id, ok := m.bigramIDs[bg]
+		if !ok {
+			id = len(m.findCounts)
+			m.bigramIDs[bg] = id
+			m.findCounts = append(m.findCounts, 1)
+		} else {
+			m.findCounts[id]++
+		}
+	}
+	m.remCounts = make([]int, len(m.findCounts))
+	return m
+}
+
+func (m *bigramMatcher) similarity(winStr string) float64 {
+	if winStr == m.findStr {
+		return 1.0
+	}
+	if len(winStr) < minBigramLen || len(m.findStr) < minBigramLen {
+		return 0
+	}
+	copy(m.remCounts, m.findCounts)
+	matches := 0
+	for i := 0; i < len(winStr)-1; i++ {
+		if id, ok := m.bigramIDs[winStr[i:i+2]]; ok && m.remCounts[id] > 0 {
+			matches++
+			m.remCounts[id]--
+		}
+	}
+	return float64(2*matches) / float64((len(winStr)-1)+(len(m.findStr)-1))
+}
+
+func computeStringSliceLCSLengthWithBuf(first, second []string, prev, cur []int) int {
+	clear(prev)
+	for i := 1; i <= len(first); i++ {
+		cur[0] = 0
+		for j := 1; j <= len(second); j++ {
+			if first[i-1] == second[j-1] {
+				cur[j] = prev[j-1] + 1
+			} else {
+				cur[j] = maxInt(prev[j], cur[j-1])
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(second)]
+}
+
 func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	targetScope := stripScopePrefix(q.scopeHint)
 
@@ -1867,6 +2068,14 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 		}
 	}
 
+	findStr := strings.Join(nonEmptyFind, "\n")
+	bgMatcher := newBigramMatcher(findStr)
+	lcsPrev := make([]int, findCount+1)
+	lcsCur := make([]int, findCount+1)
+	winBuf := make([]string, 0, q.maxWin)
+	var winStrBuf strings.Builder
+	winStrBuf.Grow(findChars)
+
 	var scored []fuzzyWindow
 	bestScore := 0
 	for winLen := q.minWin; winLen <= q.maxWin; winLen++ {
@@ -1882,7 +2091,24 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 			if !canMeetFuzzyMinBound(winNonEmpty, findCount, winChars, findChars) {
 				continue
 			}
-			score := lineSequenceSimilarity(q.normFile[i:i+winLen], q.normFind)
+
+			winBuf = winBuf[:0]
+			winStrBuf.Reset()
+			for idx := i; idx < i+winLen; idx++ {
+				ln := q.normFile[idx]
+				if ln != "" {
+					if len(winBuf) > 0 {
+						winStrBuf.WriteByte('\n')
+					}
+					winBuf = append(winBuf, ln)
+					winStrBuf.WriteString(ln)
+				}
+			}
+			lcsLines := computeStringSliceLCSLengthWithBuf(winBuf, nonEmptyFind, lcsPrev, lcsCur)
+			lineRatio := float64(2*lcsLines) / float64(len(winBuf)+findCount)
+			charScore := bgMatcher.similarity(winStrBuf.String())
+			combined := int(((lineRatio*lineSimWeight + charScore*charSimWeight) * scorePercentScale) + roundHalfOffset)
+			score := minInt(combined, maxFuzzyScore)
 			if score < minFuzzyScore {
 				continue
 			}

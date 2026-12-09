@@ -159,13 +159,27 @@ func normalizeScope(scope string) string {
 	}
 }
 
-func isProtectedTarget(base, relPosix string) bool {
-	lowerBase := strings.ToLower(base)
-	lowerRel := strings.ToLower(relPosix)
-	if protectedPaths[lowerBase] || lowerRel == ".git" || strings.HasPrefix(lowerRel, ".git/") || strings.Contains(lowerRel, "/.git/") {
-		return true
+func hasGitPathSegment(relPosix string) bool {
+	start := 0
+	for i := 0; i <= len(relPosix); i++ {
+		if i == len(relPosix) || relPosix[i] == '/' {
+			if i-start == 4 && strings.EqualFold(relPosix[start:i], ".git") {
+				return true
+			}
+			start = i + 1
+		}
 	}
-	return isEnvSecretFile(lowerBase)
+	return false
+}
+
+func isProtectedTarget(base, relPosix string) bool {
+	if base != "" && (base[0] == '.' || strings.EqualFold(base, "go.sum")) {
+		lowerBase := strings.ToLower(base)
+		if protectedPaths[lowerBase] || isEnvSecretFile(lowerBase) {
+			return true
+		}
+	}
+	return hasGitPathSegment(relPosix)
 }
 
 func resolveSafeProjectPath(root, rawPath string) (abs string, rel string, err error) {
@@ -518,25 +532,43 @@ func (wt *workspaceTracker) resolvePathlessTarget(op ParsedOp) (resolvedTarget, 
 			if pathErr != nil {
 				continue
 			}
-			info, statErr := os.Stat(absPath)
-			if statErr != nil || !info.Mode().IsRegular() || info.Size() > maxPathlessProbeBytes {
-				continue
-			}
-			raw, readErr := os.ReadFile(absPath)
-			if readErr != nil || isBinaryBytes(raw) {
-				continue
-			}
-			probeText := normalizeText(string(raw))
+			var probeText string
+			var diskState diskFileState
+			var hasDisk bool
 			if wt.virtualModified[absPath] {
 				if vState, err := wt.currentVirtual(absPath); err == nil && vState.Exists {
 					probeText = vState.Text
+					diskState, _ = wt.loadDisk(absPath)
+					hasDisk = true
 				}
-			}
-			cands, score, method, _ := LocateMatches(probeText, op)
-			if method == MethodAlreadyApplied || (len(cands) > 0 && score >= tokenFormatScore) {
-				diskState, diskErr := wt.loadDisk(absPath)
-				if diskErr != nil {
+			} else if dState, ok := wt.diskFiles[absPath]; ok {
+				if !dState.Exists {
 					continue
+				}
+				probeText = dState.Text
+				diskState = dState
+				hasDisk = true
+			}
+			if !hasDisk {
+				info, statErr := os.Stat(absPath)
+				if statErr != nil || !info.Mode().IsRegular() || info.Size() > maxPathlessProbeBytes {
+					continue
+				}
+				raw, readErr := os.ReadFile(absPath)
+				if readErr != nil || isBinaryBytes(raw) {
+					continue
+				}
+				probeText = normalizeText(string(raw))
+				diskState = diskFileState{Text: probeText, Exists: true}
+			}
+			// Fuzzy matches top out at 95 (< tokenFormatScore 96).
+			cands, score, method, _ := locateDirectOrAppliedMatches(probeText, op)
+			if method == MethodAlreadyApplied || (len(cands) > 0 && score >= tokenFormatScore) {
+				if !hasDisk {
+					wt.diskFiles[absPath] = diskState
+					if _, exists := wt.virtualFiles[absPath]; !exists {
+						wt.virtualFiles[absPath] = diskState
+					}
 				}
 				matched = append(matched, resolvedTarget{
 					absPath:          absPath,
@@ -653,6 +685,9 @@ func collectOpReplacements(op AnalyzedOp) []textReplacement {
 }
 
 func applyTextReplacements(content string, reps []textReplacement) (string, error) {
+	if len(reps) == 0 {
+		return content, nil
+	}
 	for i := range reps {
 		reps[i].order = i
 	}
@@ -672,14 +707,28 @@ func applyTextReplacements(content string, reps []textReplacement) (string, erro
 			return "", fmt.Errorf("overlapping edits detected")
 		}
 	}
-	out := content
+	totalDelta := 0
 	for _, r := range reps {
-		if r.start < 0 || r.end > len(out) || r.start > r.end {
+		if r.start < 0 || r.end > len(content) || r.start > r.end {
 			continue
 		}
-		out = out[:r.start] + r.text + out[r.end:]
+		totalDelta += len(r.text) - (r.end - r.start)
 	}
-	return out, nil
+	var out strings.Builder
+	out.Grow(maxInt(0, len(content)+totalDelta))
+	cursor := 0
+	// Walk descending slice in reverse for O(N) assembly.
+	for i := len(reps) - 1; i >= 0; i-- {
+		r := reps[i]
+		if r.start < cursor || r.end > len(content) || r.start > r.end {
+			continue
+		}
+		out.WriteString(content[cursor:r.start])
+		out.WriteString(r.text)
+		cursor = r.end
+	}
+	out.WriteString(content[cursor:])
+	return out.String(), nil
 }
 
 func patchTextWithOp(text string, op AnalyzedOp) string {

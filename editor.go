@@ -317,16 +317,29 @@ func isLinuxProcessRunning(base string) bool {
 			continue
 		}
 		comm := strings.ToLower(strings.TrimSpace(string(commBytes)))
-		cmdline := ""
-		if cmdBytes, cmdErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline")); cmdErr == nil {
-			cmdline = strings.ToLower(string(bytes.ReplaceAll(cmdBytes, []byte{0}, []byte{' '})))
-		}
-
-		if matchesLinuxEditor(base, comm, cmdline) {
+		if matchesLinuxEditor(base, comm, "") {
 			return true
+		}
+		if !editorNeedsCmdlineCheck(base) {
+			continue
+		}
+		if cmdBytes, cmdErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline")); cmdErr == nil {
+			cmdline := strings.ToLower(string(bytes.ReplaceAll(cmdBytes, []byte{0}, []byte{' '})))
+			if matchesLinuxEditor(base, comm, cmdline) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func editorNeedsCmdlineCheck(base string) bool {
+	switch base {
+	case DefaultEditor, editorCodeInsiders, editorCursor, editorZed, editorZeditor:
+		return true
+	default:
+		return false
+	}
 }
 
 func matchesLinuxEditor(base, comm, cmdline string) bool {
@@ -447,21 +460,32 @@ func hasStorageOpenedFolder(editor, resolvedRoot string) (isMatched bool, count 
 	return false, len(opened)
 }
 
+func appendVSCodeStorageDirs(editor string, seen map[string]bool, dirs []string) []string {
+	st, ok := readVSCodeStorage(editor)
+	if !ok {
+		return dirs
+	}
+	for _, win := range st.WindowsState.OpenedWindows {
+		if folders := openedWindowFolders(win, false); len(folders) > 0 {
+			d := folders[0]
+			if d != "" && (seen == nil || !seen[d]) {
+				if seen != nil {
+					seen[d] = true
+				}
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	return dirs
+}
+
 func openVSCodeWorkspaceDirs() []string {
 	var dirs []string
 	for _, ed := range []string{DefaultEditor, editorCodeInsiders, editorCursor} {
 		if !isEditorRunning(ed) {
 			continue
 		}
-		st, ok := readVSCodeStorage(ed)
-		if !ok {
-			continue
-		}
-		for _, win := range st.WindowsState.OpenedWindows {
-			if folders := openedWindowFolders(win, false); len(folders) > 0 {
-				dirs = append(dirs, folders[0])
-			}
-		}
+		dirs = appendVSCodeStorageDirs(ed, nil, dirs)
 	}
 	return dirs
 }
