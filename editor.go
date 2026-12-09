@@ -292,7 +292,7 @@ func checkVSCodeWorkspace(editorBin, editor, resolvedRoot string) (workspaceStat
 	for _, rawLine := range strings.Split(statusText, "\n") {
 		if strings.Contains(rawLine, "Window (") {
 			windowLines = append(windowLines, rawLine)
-			if rootBase != "" && strings.Contains(strings.ToLower(rawLine), rootBase) {
+			if rootBase != "" && matchesVSCodeWindowTitle(rawLine, rootBase) {
 				isStatusMatched = true
 			}
 		}
@@ -306,6 +306,23 @@ func checkVSCodeWorkspace(editorBin, editor, resolvedRoot string) (workspaceStat
 		return stateProjectNotOpen, len(windowLines)
 	}
 	return stateUnknown, len(windowLines)
+}
+
+func matchesVSCodeWindowTitle(rawLine, rootBase string) bool {
+	idx := strings.Index(rawLine, "Window (")
+	if idx < 0 {
+		return false
+	}
+	title := strings.TrimSpace(rawLine[idx+len("Window ("):])
+	title = strings.TrimSuffix(title, ")")
+	for _, part := range strings.Split(title, " - ") {
+		clean := strings.ToLower(strings.TrimSpace(part))
+		clean = strings.TrimSuffix(clean, " (workspace)")
+		if clean == rootBase {
+			return true
+		}
+	}
+	return false
 }
 
 func readVSCodeStorage(editor string) (vscodeStorage, bool) {

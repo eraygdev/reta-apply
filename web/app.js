@@ -888,7 +888,7 @@ function handleOpenClick(btn) {
   fetchJSON("/api/open", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: absPath, line: line }),
+    body: JSON.stringify({ path: absPath, line: line, scope: "web" }),
   })
     .then(function (response) {
       if (response.ok) {

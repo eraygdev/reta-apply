@@ -326,6 +326,24 @@ func (wt *workspaceTracker) currentVirtual(absPath string) (diskFileState, error
 	return wt.loadDisk(absPath)
 }
 
+func findCaseInsensitiveMatches(idx *workspaceIndex, relPath string) []string {
+	hasSlash := strings.Contains(relPath, "/")
+	targetBase := filepath.Base(filepath.FromSlash(relPath))
+	var matches []string
+	for _, cand := range idx.allRelPaths {
+		if hasSlash {
+			if strings.EqualFold(cand, relPath) {
+				matches = append(matches, cand)
+			}
+			continue
+		}
+		if strings.EqualFold(filepath.Base(filepath.FromSlash(cand)), targetBase) {
+			matches = append(matches, cand)
+		}
+	}
+	return matches
+}
+
 func (wt *workspaceTracker) resolveSinglePath(rawPath string, shouldAllowBasename bool) (resolvedTarget, error) {
 	absPath, relPath, err := resolveSafeProjectPath(wt.root, rawPath)
 	if err != nil {
@@ -340,12 +358,18 @@ func (wt *workspaceTracker) resolveSinglePath(rawPath string, shouldAllowBasenam
 		relPath:   relPath,
 		diskState: diskState,
 	}
-	if !diskState.Exists && shouldAllowBasename && !strings.Contains(relPath, "/") {
+	if !diskState.Exists && shouldAllowBasename {
 		idx, idxErr := wt.ensureIndex()
 		if idxErr != nil {
 			return resolvedTarget{}, idxErr
 		}
-		matches := idx.byBasename[filepath.Base(relPath)]
+		var matches []string
+		if !strings.Contains(relPath, "/") {
+			matches = idx.byBasename[filepath.Base(relPath)]
+		}
+		if len(matches) == 0 {
+			matches = findCaseInsensitiveMatches(idx, relPath)
+		}
 		if len(matches) == 1 {
 			candAbs, candRel, candErr := resolveSafeProjectPath(wt.root, matches[0])
 			if candErr == nil {
@@ -855,14 +879,65 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	}
 }
 
-func analyzeWriteFileOp(target resolvedTarget, op ParsedOp, analyzed *AnalyzedOp) {
+func analyzeDeleteFileOp(tracker *workspaceTracker, target resolvedTarget, analyzed *AnalyzedOp) {
+	analyzed.Method = MethodDeleteFile
+	fileExists := target.diskState.Exists
+	if tracker != nil && tracker.virtualModified[target.absPath] {
+		authors := tracker.virtualAuthors[target.absPath]
+		vState, vErr := tracker.currentVirtual(target.absPath)
+		if vErr == nil && !vState.Exists {
+			analyzed.Tier = TierRed
+			analyzed.Blocked = true
+			analyzed.Reason = fmt.Sprintf("File '%s' was already deleted by an earlier edit (%s).", target.relPath, strings.Join(authors, ", "))
+			return
+		}
+		if vErr == nil {
+			fileExists = vState.Exists
+			if len(authors) > 0 {
+				analyzed.DependsOn = append([]string(nil), authors...)
+				analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
+					fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(authors, ", "), authors[0]))
+			}
+		}
+	}
+	if !fileExists {
+		analyzed.Tier = TierRed
+		analyzed.Blocked = true
+		analyzed.Reason = missingFileReason(target.relPath, target.ambiguousMatches)
+		return
+	}
+	analyzed.Tier = TierYellow
+	analyzed.Score = exactMatchScore
+	analyzed.CanApply = true
+	analyzed.Reason = "File will be deleted."
+}
+
+func analyzeWriteFileOp(tracker *workspaceTracker, target resolvedTarget, op ParsedOp, analyzed *AnalyzedOp) {
+	fileExists := target.diskState.Exists
 	fileText := target.diskState.Text
+	var depAuthors []string
+	if tracker != nil && tracker.virtualModified[target.absPath] {
+		if vState, vErr := tracker.currentVirtual(target.absPath); vErr == nil {
+			fileExists = vState.Exists
+			fileText = vState.Text
+			depAuthors = tracker.virtualAuthors[target.absPath]
+			if len(depAuthors) > 0 {
+				analyzed.DependsOn = append([]string(nil), depAuthors...)
+			}
+		}
+	}
+
 	normReplace := normalizeText(op.Replace)
 	diffReplace := op.Replace
 	switch {
-	case !target.diskState.Exists:
+	case !fileExists:
 		analyzed.Method = MethodNewFile
 		analyzed.Tier = TierGreen
+		if len(depAuthors) > 0 {
+			analyzed.Tier = TierYellow
+			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
+				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(depAuthors, ", "), depAuthors[0]))
+		}
 		analyzed.Score = exactMatchScore
 		analyzed.CanApply = true
 		analyzed.Reason = "Create new file."
@@ -871,7 +946,11 @@ func analyzeWriteFileOp(target resolvedTarget, op ParsedOp, analyzed *AnalyzedOp
 		analyzed.Tier = TierBlue
 		analyzed.Score = exactMatchScore
 		analyzed.CanApply = false
-		analyzed.Reason = "File already matches target content."
+		if len(depAuthors) > 0 {
+			analyzed.Reason = "File already matches target content after earlier edit in this message."
+		} else {
+			analyzed.Reason = "File already matches target content."
+		}
 		diffReplace = fileText
 	default:
 		analyzed.Method = MethodFullFile
@@ -879,6 +958,10 @@ func analyzeWriteFileOp(target resolvedTarget, op ParsedOp, analyzed *AnalyzedOp
 		analyzed.Score = exactMatchScore
 		analyzed.CanApply = true
 		analyzed.Reason = "Overwrite entire existing file."
+		if len(depAuthors) > 0 {
+			analyzed.Warnings = appendUniqueWarning(analyzed.Warnings,
+				fmt.Sprintf("Depends on earlier edit (%s) in this file; apply together or apply %s first.", strings.Join(depAuthors, ", "), depAuthors[0]))
+		}
 		if len(fileText) >= minShrinkWarnBytes && len(normReplace) < len(fileText)/2 {
 			analyzed.Warnings = append(analyzed.Warnings,
 				fmt.Sprintf("Full-file overwrite reduces file from %d to %d bytes; verify no code was truncated.", len(fileText), len(normReplace)))
@@ -964,19 +1047,9 @@ func analyzeSingleOp(tracker *workspaceTracker, index int, op ParsedOp) (Analyze
 
 	switch op.Kind {
 	case OpDeleteFile:
-		analyzed.Method = MethodDeleteFile
-		if !target.diskState.Exists {
-			analyzed.Tier = TierRed
-			analyzed.Blocked = true
-			analyzed.Reason = missingFileReason(target.relPath, target.ambiguousMatches)
-		} else {
-			analyzed.Tier = TierYellow
-			analyzed.Score = exactMatchScore
-			analyzed.CanApply = true
-			analyzed.Reason = "File will be deleted."
-		}
+		analyzeDeleteFileOp(tracker, target, &analyzed)
 	case OpWriteFile:
-		analyzeWriteFileOp(target, op, &analyzed)
+		analyzeWriteFileOp(tracker, target, op, &analyzed)
 	default:
 		analyzePatchOp(tracker, patchAnalysisInput{op: op, target: target, analyzed: &analyzed})
 	}

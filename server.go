@@ -37,6 +37,9 @@ type serverState struct {
 	Token             string
 	Markdown          string
 	RawOps            []ParsedOp
+	WebRoot           string
+	WebMarkdown       string
+	WebRawOps         []ParsedOp
 	IsWatchMode       bool
 	HasActiveHUD      bool
 	HasActiveFullUI   bool
@@ -295,6 +298,22 @@ func resolveRequestScope(raw string) string {
 	return ScopeWeb
 }
 
+func (s *serverState) webContextLocked() (string, string, []ParsedOp) {
+	if s.WebRoot == "" {
+		s.WebRoot = s.Root
+		s.WebMarkdown = s.Markdown
+		s.WebRawOps = append([]ParsedOp(nil), s.RawOps...)
+	}
+	return s.WebRoot, s.WebMarkdown, s.WebRawOps
+}
+
+func (s *serverState) contextForScopeLocked(scope string) (string, string, []ParsedOp) {
+	if scope == ScopeWeb {
+		return s.webContextLocked()
+	}
+	return s.Root, s.Markdown, s.RawOps
+}
+
 func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, "") {
 		return
@@ -318,24 +337,34 @@ func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSONBody(w, r, &payload, false) {
 			return
 		}
-		s.Markdown = payload.Markdown
 		if payload.Scope != "" {
 			scope = resolveRequestScope(payload.Scope)
 		}
-		s.CachedHUDRev++
-		s.CachedHUDAnalysis = nil
+		if scope == ScopeWeb {
+			s.webContextLocked()
+			s.WebMarkdown = payload.Markdown
+		} else {
+			s.Markdown = payload.Markdown
+			s.CachedHUDRev++
+			s.CachedHUDAnalysis = nil
+		}
 	}
 
-	rawOps := ParseMarkdown(s.Markdown)
-	analysis, err := AnalyzeWorkspaceWithDeps(s.Root, rawOps, scope, s.Deps)
+	root, markdown, _ := s.contextForScopeLocked(scope)
+	rawOps := ParseMarkdown(markdown)
+	analysis, err := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.RawOps = rawOps
+	if scope == ScopeWeb {
+		s.WebRawOps = rawOps
+	} else {
+		s.RawOps = rawOps
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"markdown": s.Markdown,
+		"markdown": markdown,
 		"analysis": analysis,
 	})
 }
@@ -355,10 +384,11 @@ func (s *serverState) handleAPIApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := resolveRequestScope(payload.Scope)
+	root, _, rawOps := s.contextForScopeLocked(scope)
 
 	appliedIDs, err := ApplySelectedWithScope(ApplyRequest{
-		Root:        s.Root,
-		RawOps:      s.RawOps,
+		Root:        root,
+		RawOps:      rawOps,
 		SelectedIDs: payload.Selected,
 		Scope:       scope,
 		Deps:        s.Deps,
@@ -371,7 +401,7 @@ func (s *serverState) handleAPIApply(w http.ResponseWriter, r *http.Request) {
 	s.CachedHUDRev++
 	s.CachedHUDAnalysis = nil
 
-	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(s.Root, s.RawOps, scope, s.Deps)
+	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
 	if analyzeErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, analyzeErr.Error())
 		return
@@ -402,14 +432,15 @@ func (s *serverState) handleHistoryStep(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	scope := resolveRequestScope(payload.Scope)
+	root, _, rawOps := s.contextForScopeLocked(scope)
 
 	var count int
 	var stepIDs []string
 	var err error
 	if isUndo {
-		count, stepIDs, err = UndoScopeWithDeps(scope, s.Root, s.Deps)
+		count, stepIDs, err = UndoScopeWithDeps(scope, root, s.Deps)
 	} else {
-		count, stepIDs, err = RedoScopeWithDeps(scope, s.Root, s.Deps)
+		count, stepIDs, err = RedoScopeWithDeps(scope, root, s.Deps)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -419,7 +450,7 @@ func (s *serverState) handleHistoryStep(w http.ResponseWriter, r *http.Request, 
 	s.CachedHUDRev++
 	s.CachedHUDAnalysis = nil
 
-	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(s.Root, s.RawOps, scope, s.Deps)
+	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
 	if analyzeErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, analyzeErr.Error())
 		return
@@ -453,15 +484,16 @@ func (s *serverState) handleAPIOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload struct {
-		Path string `json:"path"`
-		Line int    `json:"line"`
+		Path  string `json:"path"`
+		Line  int    `json:"line"`
+		Scope string `json:"scope"`
 	}
 	if !decodeJSONBody(w, r, &payload, false) {
 		return
 	}
 
 	s.Lock()
-	root := s.Root
+	root, _, _ := s.contextForScopeLocked(resolveRequestScope(payload.Scope))
 	deps := s.Deps
 	s.Unlock()
 
@@ -671,6 +703,9 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 	s.Lock()
 	wasActiveFullUI := s.HasActiveFullUI
 	s.HasActiveFullUI = true
+	s.WebRoot = s.Root
+	s.WebMarkdown = s.Markdown
+	s.WebRawOps = append([]ParsedOp(nil), s.RawOps...)
 	port := s.Port
 	token := s.Token
 	deps := s.Deps
@@ -699,14 +734,18 @@ func (s *serverState) handleAPIHUDDismiss(w http.ResponseWriter, r *http.Request
 	s.Lock()
 	curHash := hashClipboardText(s.Markdown)
 	curGenStr := strconv.FormatUint(s.HUDGeneration, 10)
+	if reqGenStr != "" && reqGenStr != curGenStr {
+		s.Unlock()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	if isBeacon && reqHash == "" && curHash != "" && reqGenStr != curGenStr {
 		s.Unlock()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	isSameGen := reqGenStr == "" || reqGenStr == curGenStr
 	didDismiss := false
-	if (reqHash != "" && reqHash == curHash) || (reqHash == "" && isSameGen) {
+	if reqHash == "" || reqHash == curHash {
 		s.DismissedHash = curHash
 		s.LastHUDActive = time.Time{}
 		s.HasActiveHUD = false

@@ -110,8 +110,12 @@ var knownExtensionlessFiles = map[string]bool{
 }
 
 var fenceLanguageTokens = map[string]bool{
-	"makefile": true,
-	"justfile": true,
+	"makefile":      true,
+	"justfile":      true,
+	"dockerfile":    true,
+	"containerfile": true,
+	"vb.net":        true,
+	"asp.net":       true,
 }
 
 var knownDotfiles = map[string]bool{
@@ -135,8 +139,6 @@ var extraKnownExts = map[string]bool{
 	".scala": true, ".groovy": true, ".fs": true, ".vb": true, ".m": true,
 	".mm": true, ".jl": true, ".fish": true, ".zsh": true, ".mak": true,
 }
-
-
 
 type pendingFindSpec struct {
 	fence      fencedBlock
@@ -494,12 +496,24 @@ func (p *markdownParser) processFence(fence fencedBlock) {
 func (p *markdownParser) resolveFenceFilePath(fence fencedBlock) (string, []string, bool) {
 	filePath := fence.FileHint
 	if filePath == "" {
-		if commentPath := extractFileFromCommentLine(fence.Body); commentPath != "" {
-			filePath = resolveShortHintAgainstCandidates(commentPath, p.currentFiles)
-		}
+		filePath = extractFileFromCommentLine(fence.Body)
+	}
+	if filePath != "" {
+		filePath = resolveShortHintAgainstCandidates(filePath, p.currentFiles)
 	}
 	if filePath == "" {
 		return p.currentFile, cloneMultiCandidates(p.currentFiles), false
+	}
+	if !strings.Contains(filePath, "/") {
+		if len(p.currentFiles) > 1 {
+			for _, cand := range p.currentFiles {
+				if strings.EqualFold(filepath.Base(filepath.FromSlash(cand)), filePath) {
+					return p.currentFile, cloneMultiCandidates(p.currentFiles), true
+				}
+			}
+		} else if p.currentFile != "" && strings.EqualFold(filepath.Base(filepath.FromSlash(p.currentFile)), filePath) {
+			return p.currentFile, nil, true
+		}
 	}
 	if filePath != p.currentFile || len(p.currentFiles) > 1 {
 		p.flushPendingFind()
@@ -746,6 +760,15 @@ func isFenceClose(trimmed string, openChar byte, openCount int) bool {
 	return strings.TrimSpace(trimmed[n:]) == ""
 }
 
+func isNumericExtension(tok string) bool {
+	cleaned := cleanCandidatePath(tok)
+	if strings.Contains(cleaned, "/") {
+		return false
+	}
+	ext := strings.TrimPrefix(filepath.Ext(cleaned), ".")
+	return ext != "" && isAllDigits(ext)
+}
+
 func parseFenceInfo(info string) (lang, fileHint string) {
 	fields := strings.Fields(info)
 	if len(fields) == 0 {
@@ -754,9 +777,17 @@ func parseFenceInfo(info string) (lang, fileHint string) {
 	first := fields[0]
 	if strings.Contains(first, ":") {
 		parts := strings.SplitN(first, ":", 2)
-		return strings.TrimSpace(parts[0]), cleanCandidatePath(parts[1])
+		cand := cleanCandidatePath(parts[1])
+		if looksLikePath(cand) && !isNumericExtension(cand) {
+			return strings.TrimSpace(parts[0]), cand
+		}
+		return strings.TrimSpace(parts[0]), ""
 	}
-	if !fenceLanguageTokens[first] && looksLikePath(first) {
+	lowerFirst := strings.ToLower(first)
+	if !fenceLanguageTokens[first] &&
+		fenceLangAliases[lowerFirst] == "" &&
+		!nonCodeFenceLangs[lowerFirst] &&
+		isStrongFilePath(first) {
 		return "", cleanCandidatePath(first)
 	}
 	lang = first
@@ -765,7 +796,7 @@ func parseFenceInfo(info string) (lang, fileHint string) {
 			_, val, _ := strings.Cut(tok, "=")
 			return lang, cleanCandidatePath(val)
 		}
-		if looksLikePath(tok) {
+		if looksLikePath(tok) && !isNumericExtension(tok) {
 			return lang, cleanCandidatePath(tok)
 		}
 	}
@@ -1496,7 +1527,7 @@ func parseSearchReplaceBlocks(body string) (pairs []srPair, commentFileHint stri
 	return pairs, commentFileHint, true
 }
 
-func parseDiffHeaderPath(raw string) string {
+func parseDiffHeaderPath(raw, expectedPrefix string) string {
 	trimmed := strings.TrimSpace(raw)
 	if tabIdx := strings.IndexByte(trimmed, '\t'); tabIdx >= 0 {
 		trimmed = trimmed[:tabIdx]
@@ -1505,8 +1536,9 @@ func parseDiffHeaderPath(raw string) string {
 	if trimmed == diffDevNull {
 		return diffDevNull
 	}
-	trimmed = strings.TrimPrefix(trimmed, "a/")
-	trimmed = strings.TrimPrefix(trimmed, diffStripPrefix)
+	if expectedPrefix != "" {
+		trimmed = strings.TrimPrefix(trimmed, expectedPrefix)
+	}
 	return cleanCandidatePath(trimmed)
 }
 
@@ -1524,14 +1556,14 @@ func parseUnifiedDiff(in diffParseInput) []ParsedOp {
 	for i := 0; i < len(lines); {
 		line := lines[i]
 		if strings.HasPrefix(line, diffOldFilePrefix) {
-			oldPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffOldFilePrefix))
+			oldPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffOldFilePrefix), "a/")
 			oldHeaderLine = line
 			newHeaderLine = ""
 			i++
 			continue
 		}
 		if strings.HasPrefix(line, diffNewFilePrefix) {
-			newPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffNewFilePrefix))
+			newPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffNewFilePrefix), diffStripPrefix)
 			newHeaderLine = line
 			if newPath == diffDevNull && oldPath != "" && oldPath != diffDevNull {
 				ops = append(ops, ParsedOp{
