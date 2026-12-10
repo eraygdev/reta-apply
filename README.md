@@ -1,25 +1,21 @@
 # reta-apply
 
-> Go library powering `reta apply` — LLM Markdown edit parsing, formatting-tolerant code matching, scoped undo/redo, Web Diff UI, and clipboard HUD watcher.
+> Copy AI-generated Markdown edits and apply them straight to your project — in one click from a compact floating HUD.
 
 ![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 
----
+`reta-apply` (`package apply`) is the Go library powering `reta apply` in [reta-toolkit](https://github.com/eraygdev/reta-toolkit).
 
-## Overview
-
-`reta-apply` (`package apply`) provides the core edit-application engine used by [reta-toolkit](https://github.com/eraygdev/reta-toolkit). It parses LLM-generated Markdown patches, locates targets in a workspace with formatting-tolerant matching, applies changes safely with scoped undo/redo snapshots, and serves an embedded local Web Diff UI and background clipboard HUD.
-
-Host-specific integrations (clipboard, config, `.retasign` checks, cache paths, notifications) are injected via `apply.Deps` so the library stays decoupled from the host CLI.
+When you copy code changes from an AI chat, `reta-apply` parses the Markdown, finds the matching lines in your project, and lets you apply them immediately through a lightweight floating HUD — or open the full Web Diff UI for line-by-line review.
 
 ## Features
 
-- **Multi-format Markdown parser** — extracts fenced `Find`/`Replace` blocks (multilingual labels), `SEARCH`/`REPLACE` blocks, unified diffs, full-file writes, and delete directives.
-- **4-tier workspace matcher** — scores edits across exact, indentation-adjusted, token-format, code-token, and fuzzy matching (`green`, `yellow`, `blue`, `red`), with pathless fallback and sequential virtual file tracking.
-- **Safe apply & scoped undo/redo** — validates root boundaries and protected paths (`.env*`, `.git`, `.retasign`, `go.sum`), preserves BOM/CRLF/permissions, and maintains isolated `web`, `hud`, and `global` undo/redo stacks.
-- **Embedded Web Diff UI & HUD** — serves local HTTP review UIs via `embed.FS` with token auth and clickable file/line links (`code`, `cursor`, `zed`).
-- **Cross-platform clipboard watcher** — monitors clipboard changes on Linux (X11/Wayland), macOS, and Windows and launches a compact HUD when a `.retasign` project is open.
+- **Clipboard-to-project integration** — turns copied `Find`/`Replace` blocks, `SEARCH`/`REPLACE` blocks, unified diffs, and full-file writes directly into workspace edits.
+- **Quick-apply floating HUD** — watches your clipboard in the background (Linux, macOS, Windows) and pops up a compact window when a `.retasign` project is open so you can apply changes in seconds.
+- **Smart matching & Web Diff UI** — tolerates indentation, formatting, and comment differences with confidence tiers (`green`, `yellow`, `blue`, `red`), plus a local diff viewer with clickable editor links (`code`, `cursor`, `zed`).
+- **Safe & reversible** — blocks edits to sensitive files (`.env*`, `.git`, `.retasign`, `go.sum`), preserves line endings and permissions, and keeps isolated `web`, `hud`, and `global` undo/redo history.
+- **Decoupled host hooks** — injects clipboard, config, cache paths, and project checks via `apply.Deps`.
 
 ## Installation
 
@@ -81,23 +77,6 @@ Key entrypoints by workflow:
 - **Apply & history:** `ApplySelectedWithScope`, `UndoScopeWithDeps`, `RedoScopeWithDeps`
 - **Web Diff UI:** `StartInteractiveUIWithDeps`
 - **HUD watcher:** `RunWatchWithDeps`, `StartBackgroundWatchWithDeps`, `StopBackgroundWatchWithDeps`, `GetWatchStatusWithDeps`
-
-## Project Structure
-
-```text
-reta-apply/
-├── deps.go            # Deps injection struct, RuntimeConfig, and HUD/scope constants
-├── types.go           # ParsedOp, AnalyzedOp, MatchCandidate, and DiffLine models
-├── parser.go          # Markdown, SEARCH/REPLACE, and unified diff parser
-├── matcher.go         # Multi-stage code matcher and unified diff builder
-├── engine.go          # Workspace analyzer, sequential patcher, and scoped undo/redo
-├── server.go          # Embedded HTTP server for Web Diff UI and HUD endpoints
-├── editor.go          # Editor CLI lookup, running-process check, and --goto launcher
-├── watch.go           # Background clipboard watcher and HUD window launcher
-├── watch_*.go         # OS-specific monitor, terminal, lock, and clipboard hooks
-├── helpers.go         # Path safety, JSON/file helpers, and language detection
-└── web/               # Embedded Web Diff UI and HUD assets (HTML/CSS/JS)
-```
 
 ## Testing
 
