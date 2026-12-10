@@ -263,6 +263,11 @@ func locateDirectOrAppliedMatches(fileText string, op ParsedOp) ([]MatchCandidat
 	return locateMatches(fileText, op, false)
 }
 
+type matchCandidateInfo struct {
+	score  int
+	method MatchMethod
+}
+
 func locateMatches(fileText string, op ParsedOp, allowFuzzy bool) ([]MatchCandidate, int, MatchMethod, string) {
 	fileNorm := normalizeText(fileText)
 	findNorm := normalizeText(op.Find)
@@ -287,6 +292,12 @@ func locateMatches(fileText string, op ParsedOp, allowFuzzy bool) ([]MatchCandid
 		})
 	}
 	if candidates, score, ok := findAlreadyAppliedMatches(&req); ok {
+		if allowFuzzy && isContiguousSubsliceReplace(&req) {
+			if fuzzyCands, fuzzyReason := findFuzzyMatches(&req, op.ScopeHint); len(fuzzyCands) > 0 &&
+				fuzzyMatchExtendsAny(req.fileText, fuzzyCands[0], candidates) {
+				return fuzzyCands, fuzzyCands[0].Score, MethodFuzzy, fuzzyReason
+			}
+		}
 		return prioritizeByScope(candidates, op.ScopeHint), score, MethodAlreadyApplied, "Already applied in target file."
 	}
 	if allowFuzzy {
@@ -303,7 +314,10 @@ func resolveMatchedCandidates(in matchedCandidatesInput) ([]MatchCandidate, int,
 		return prioritizeByScope(markCandidatesAlreadyApplied(candidates, exactMatchScore), in.scopeHint), exactMatchScore, MethodAlreadyApplied, "Already applied in target file."
 	}
 	if in.req.kind == OpReplace || in.req.kind == OpReplaceAll {
-		remaining, appliedCands, repScore := filterAppliedOverlap(in.req, candidates)
+		remaining, appliedCands, repScore := filterAppliedOverlap(in.req, candidates, matchCandidateInfo{
+			score:  in.score,
+			method: in.method,
+		})
 		if len(remaining) == 0 && len(appliedCands) > 0 {
 			return prioritizeByScope(markCandidatesAlreadyApplied(appliedCands, repScore), in.scopeHint), repScore, MethodAlreadyApplied, "Already applied in target file."
 		}
@@ -339,9 +353,9 @@ func markCandidatesAlreadyApplied(candidates []MatchCandidate, score int) []Matc
 	return candidates
 }
 
-func matchReplaceCandidates(req *matchRequest) ([]MatchCandidate, int) {
+func matchReplaceCandidates(req *matchRequest) ([]MatchCandidate, int, MatchMethod) {
 	if strings.TrimSpace(req.repText) == "" {
-		return nil, 0
+		return nil, 0, MethodNone
 	}
 	repReq := matchRequest{
 		fileText:       req.fileText,
@@ -358,7 +372,7 @@ func matchReplaceCandidates(req *matchRequest) ([]MatchCandidate, int) {
 		hasIndentUnit:  req.hasIndentUnit,
 		normFileLines:  req.normFileLines,
 	}
-	cands, score, _, _ := findDirectMatches(&repReq)
+	cands, score, method, _ := findDirectMatches(&repReq)
 	req.fileTokens = repReq.fileTokens
 	req.hasFileTokens = repReq.hasFileTokens
 	req.fileCodeTokens = repReq.fileCodeTokens
@@ -366,27 +380,58 @@ func matchReplaceCandidates(req *matchRequest) ([]MatchCandidate, int) {
 	req.fileIndentUnit = repReq.fileIndentUnit
 	req.hasIndentUnit = repReq.hasIndentUnit
 	req.normFileLines = repReq.normFileLines
-	return cands, score
+	return cands, score, method
 }
 
 func candidatesOverlap(a, b MatchCandidate) bool {
 	return a.StartByte < b.EndByte && b.StartByte < a.EndByte
 }
 
-func filterAppliedOverlap(req *matchRequest, findCands []MatchCandidate) (remaining []MatchCandidate, appliedCands []MatchCandidate, appliedScore int) {
+func hasNonSpaceOutsideSpan(text string, outerStart, outerEnd, innerStart, innerEnd int) bool {
+	if outerStart < innerStart && strings.TrimSpace(text[outerStart:innerStart]) != "" {
+		return true
+	}
+	if outerEnd > innerEnd && strings.TrimSpace(text[innerEnd:outerEnd]) != "" {
+		return true
+	}
+	return false
+}
+
+func isStrongerDirectMatch(repInfo, findInfo matchCandidateInfo) bool {
+	if repInfo.score != findInfo.score {
+		return repInfo.score > findInfo.score
+	}
+	return repInfo.method == MethodExact && findInfo.method != MethodExact
+}
+
+func doesReplaceCoverFind(req *matchRequest, fc MatchCandidate, findInfo matchCandidateInfo, rc MatchCandidate, repInfo matchCandidateInfo) bool {
+	if !candidatesOverlap(fc, rc) {
+		return false
+	}
+	if hasNonSpaceOutsideSpan(req.fileText, fc.StartByte, fc.EndByte, rc.StartByte, rc.EndByte) {
+		return false
+	}
+	if hasNonSpaceOutsideSpan(req.fileText, rc.StartByte, rc.EndByte, fc.StartByte, fc.EndByte) {
+		return true
+	}
+	return isStrongerDirectMatch(repInfo, findInfo)
+}
+
+func filterAppliedOverlap(req *matchRequest, findCands []MatchCandidate, findInfo matchCandidateInfo) (remaining []MatchCandidate, appliedCands []MatchCandidate, appliedScore int) {
 	if (req.kind != OpReplace && req.kind != OpReplaceAll) || len(findCands) == 0 {
 		return findCands, nil, 0
 	}
-	repCands, repScore := matchReplaceCandidates(req)
+	repCands, repScore, repMethod := matchReplaceCandidates(req)
 	if len(repCands) == 0 {
 		return findCands, nil, 0
 	}
+	repInfo := matchCandidateInfo{score: repScore, method: repMethod}
 
 	usedRep := make([]bool, len(repCands))
 	for _, fc := range findCands {
 		isCovered := false
 		for i, rc := range repCands {
-			if candidatesOverlap(fc, rc) {
+			if doesReplaceCoverFind(req, fc, findInfo, rc, repInfo) {
 				isCovered = true
 				if !usedRep[i] {
 					usedRep[i] = true
@@ -401,6 +446,33 @@ func filterAppliedOverlap(req *matchRequest, findCands []MatchCandidate) (remain
 	return remaining, appliedCands, repScore
 }
 
+func isContiguousSubsliceReplace(req *matchRequest) bool {
+	if req.kind != OpReplace && req.kind != OpReplaceAll {
+		return false
+	}
+	findTokens := tokenizeForLang(req.findText, req.lang)
+	repTokens := tokenizeForLang(req.repText, req.lang)
+	if len(repTokens) == 0 || len(findTokens) <= len(repTokens) {
+		return false
+	}
+	limit := len(findTokens) - len(repTokens)
+	for i := 0; i <= limit; i++ {
+		if tokensMatch(findTokens[i:i+len(repTokens)], repTokens) {
+			return true
+		}
+	}
+	return false
+}
+
+func fuzzyMatchExtendsAny(fileText string, fuzzy MatchCandidate, appliedCands []MatchCandidate) bool {
+	for _, ac := range appliedCands {
+		if candidatesOverlap(fuzzy, ac) && hasNonSpaceOutsideSpan(fileText, fuzzy.StartByte, fuzzy.EndByte, ac.StartByte, ac.EndByte) {
+			return true
+		}
+	}
+	return false
+}
+
 func findAlreadyAppliedMatches(req *matchRequest) ([]MatchCandidate, int, bool) {
 	if req.kind != OpReplace && req.kind != OpReplaceAll {
 		return nil, 0, false
@@ -413,7 +485,7 @@ func findAlreadyAppliedMatches(req *matchRequest) ([]MatchCandidate, int, bool) 
 	if !isMultiLine && len(tokenize(req.repText)) < minTokenMatchCount {
 		return nil, 0, false
 	}
-	cands, score := matchReplaceCandidates(req)
+	cands, score, _ := matchReplaceCandidates(req)
 	if len(cands) == 0 {
 		return nil, 0, false
 	}

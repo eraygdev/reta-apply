@@ -117,6 +117,106 @@ func TestLocateMatchesTokenFormatAlreadyAppliedAndFuzzyScope(t *testing.T) {
 	}
 }
 
+func TestLocateMatchesSubspanDeletionAndFormatChanges(t *testing.T) {
+	delFind := "const syncChannel = typeof BroadcastChannel !== \"undefined\"\n" +
+		"  ? new BroadcastChannel(SYNC_CHANNEL_NAME)\n" +
+		"  : null;\n\n" +
+		"function setRightTab(tab) {"
+	delRep := "function setRightTab(tab) {"
+
+	cases := []struct {
+		name       string
+		lang       string
+		src        string
+		find       string
+		replace    string
+		wantMethod MatchMethod
+		wantScore  int
+	}{
+		{
+			name: "partial deletion with retained context is not already applied",
+			lang: "javascript",
+			src: "const syncChannel = typeof BroadcastChannel !== \"undefined\"\n" +
+				"  ? new BroadcastChannel(SYNC_CHANNEL_NAME)\n" +
+				"  : null;\n\n" +
+				"function setRightTab(tab) {\n  return tab;\n}\n",
+			find:       delFind,
+			replace:    delRep,
+			wantMethod: MethodExact,
+			wantScore:  exactMatchScore,
+		},
+		{
+			name: "partial deletion already removed reports already applied",
+			lang: "javascript",
+			src: "const APP_VERSION = 1;\n\nfunction setRightTab(tab) {\n  return tab;\n}\n",
+			find:       delFind,
+			replace:    delRep,
+			wantMethod: MethodAlreadyApplied,
+			wantScore:  exactMatchScore,
+		},
+		{
+			name: "partial deletion with minor difference falls back to fuzzy",
+			lang: "javascript",
+			src: "const syncChannel = typeof BroadcastChannel !== \"undefined\"\n" +
+				"  ? new BroadcastChannel(OTHER_CHANNEL)\n" +
+				"  : null;\n\n" +
+				"function setRightTab(tab) {\n  return tab;\n}\n",
+			find:       delFind,
+			replace:    delRep,
+			wantMethod: MethodFuzzy,
+		},
+		{
+			name:       "wrapping replacement already on disk reports already applied",
+			lang:       "go",
+			src:        "val := bar(foo(a, b))\n",
+			find:       "foo(a, b)",
+			replace:    "bar(foo(a, b))",
+			wantMethod: MethodAlreadyApplied,
+			wantScore:  exactMatchScore,
+		},
+		{
+			name:       "js quote change on disk is not already applied",
+			lang:       "javascript",
+			src:        "const label = 'alpha';\n",
+			find:       "const label = 'alpha';",
+			replace:    `const label = "alpha";`,
+			wantMethod: MethodExact,
+			wantScore:  exactMatchScore,
+		},
+		{
+			name:       "js quote change already on disk reports already applied",
+			lang:       "javascript",
+			src:        "const label = \"alpha\";\n",
+			find:       "const label = 'alpha';",
+			replace:    `const label = "alpha";`,
+			wantMethod: MethodAlreadyApplied,
+			wantScore:  exactMatchScore,
+		},
+		{
+			name:       "adding inline comment is not already applied",
+			lang:       "go",
+			src:        "timeout := 30\n",
+			find:       "timeout := 30",
+			replace:    "timeout := 30 // seconds",
+			wantMethod: MethodExact,
+			wantScore:  exactMatchScore,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			op := ParsedOp{Language: tc.lang, Kind: OpReplace, Find: tc.find, Replace: tc.replace}
+			cands, score, method, reason := LocateMatches(tc.src, op)
+			if method != tc.wantMethod || len(cands) == 0 {
+				t.Fatalf("LocateMatches() = (len=%d, %d, %s, %q), want method=%s", len(cands), score, method, reason, tc.wantMethod)
+			}
+			if tc.wantScore > 0 && score != tc.wantScore {
+				t.Fatalf("score = %d, want %d", score, tc.wantScore)
+			}
+		})
+	}
+}
+
 func TestBuildUnifiedDiffSmallAndLargeHirschberg(t *testing.T) {
 	small := BuildUnifiedDiff("a\nb\nc", "a\nx\nc\nd", 10)
 	if len(small) != 5 {
