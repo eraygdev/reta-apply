@@ -340,6 +340,8 @@ func TestDisableChromiumTranslateFirstExeAndDisabledWatch(t *testing.T) {
 }
 
 func TestHUDDismissIgnoresStaleUninitializedBeacon(t *testing.T) {
+	setupTestEnv(t)
+
 	state := &serverState{
 		Token:         "tok",
 		Markdown:      "```go\nfunc a() {}\n```",
@@ -418,4 +420,88 @@ func TestWatchCoordinatorHandleClipboardUpdateIsolated(t *testing.T) {
 	joined := strings.Join(args, " ")
 	assertContains(t, joined, "--window-position=10,20")
 	assertContains(t, joined, "--user-data-dir=/tmp/hud-prof")
+}
+
+func TestWatchCoordinatorSkipsAndWatchStatusHelpers(t *testing.T) {
+	setupTestEnv(t)
+	silenceStdio(t)
+
+	clip := "plain text without code blocks"
+	var projectsCalled bool
+	deps := Deps{
+		ReadClipboard: func() (string, error) { return clip, nil },
+		Config: func() RuntimeConfig {
+			return RuntimeConfig{Editor: DefaultEditor, HUDEnabled: true, HUDMonitor: 1}
+		},
+	}
+	state := &serverState{
+		Token:         "tok",
+		DismissedHash: "old",
+		Deps:          deps,
+		ShutdownSig:   make(chan struct{}),
+	}
+	wc := &watchCoordinator{
+		state: state,
+		hooks: watchHooks{
+			findProjects: func(Deps) []string {
+				projectsCalled = true
+				return nil
+			},
+			launchHUD: func(string, string, Deps) { t.Fatal("unexpected launchHUD") },
+		},
+	}
+
+	wc.handleClipboardUpdate(true)
+	if projectsCalled || state.DismissedHash != "" {
+		t.Fatalf("non-markdown copy should clear DismissedHash without project lookup (called=%v, hash=%q)", projectsCalled, state.DismissedHash)
+	}
+
+	clip = "```go\nfunc x() {}\n```"
+	wc.handleClipboardUpdate(false)
+	if !projectsCalled {
+		t.Fatal("expected findProjects call for markdown clipboard")
+	}
+
+	st := GetWatchStatusWithDeps(deps)
+	if st.IsRunning || !st.HUDEnabled || st.Monitor != 1 || st.LogPath == "" {
+		t.Fatalf("GetWatchStatusWithDeps(stopped) = %+v", st)
+	}
+
+	var notices []string
+	deps.NotifyOK = func(m string) { notices = append(notices, m) }
+	deps.NotifyDim = func(m string) { notices = append(notices, m) }
+	PrintWatchStatusWithDeps(deps)
+	if len(notices) != 2 || !strings.Contains(notices[0], "stopped") {
+		t.Fatalf("PrintWatchStatusWithDeps(stopped) = %v", notices)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ping" && r.URL.Query().Get("token") == "alive-tok" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	if _, err := writeWatchState(port, "alive-tok", deps); err != nil {
+		t.Fatal(err)
+	}
+	pid, started, err := StartBackgroundWatchWithDeps(false, deps)
+	if err != nil || started || pid != os.Getpid() {
+		t.Fatalf("StartBackgroundWatchWithDeps(already running) = (%d, %v, %v)", pid, started, err)
+	}
+
+	notices = nil
+	PrintWatchStatusWithDeps(deps)
+	if len(notices) != 2 || !strings.Contains(notices[0], "running") {
+		t.Fatalf("PrintWatchStatusWithDeps(running) = %v", notices)
+	}
 }

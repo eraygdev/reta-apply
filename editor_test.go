@@ -193,6 +193,41 @@ func TestOpenFileInEditorWithInjectedRuntime(t *testing.T) {
 	if err != nil || notOpenOut.OK || !strings.Contains(notOpenOut.Warning, "is not open") {
 		t.Fatalf("openFileInEditorWithRuntime(not open) = (%+v, %v)", notOpenOut, err)
 	}
+
+	notRunningRT := rt
+	notRunningRT.checkVSWorkspace = func(string, string, string) (workspaceState, int) {
+		return stateNotRunning, 0
+	}
+	notRunningOut, err := openFileInEditorWithRuntime(Deps{}, notRunningRT, root, target, 3)
+	if err != nil || notRunningOut.OK || !strings.Contains(notRunningOut.Warning, "not running") {
+		t.Fatalf("openFileInEditorWithRuntime(stateNotRunning) = (%+v, %v)", notRunningOut, err)
+	}
+
+	unknownRT := rt
+	unknownRT.checkVSWorkspace = func(string, string, string) (workspaceState, int) {
+		return stateUnknown, 2
+	}
+	if okOut, okErr := openFileInEditorWithRuntime(Deps{}, unknownRT, root, target, 7); okErr != nil || !okOut.OK || gotReq.line != 7 || gotReq.winCount != 2 {
+		t.Fatalf("openFileInEditorWithRuntime(stateUnknown) = (%+v, %v, req=%+v)", okOut, okErr, gotReq)
+	}
+
+	zedDeps := Deps{Config: func() RuntimeConfig { return RuntimeConfig{Editor: "zed"} }}
+	zedRT := rt
+	zedRT.checkVSWorkspace = func(string, string, string) (workspaceState, int) {
+		t.Fatal("unexpected workspace check for zed")
+		return stateUnknown, 0
+	}
+	if zedOut, zedErr := openFileInEditorWithRuntime(zedDeps, zedRT, root, target, 4); zedErr != nil || !zedOut.OK || gotReq.editor != "zed" {
+		t.Fatalf("openFileInEditorWithRuntime(zed) = (%+v, %v, req=%+v)", zedOut, zedErr, gotReq)
+	}
+
+	errRT := rt
+	errRT.runGoto = func(editorGotoRequest) error {
+		return os.ErrPermission
+	}
+	if _, runErr := openFileInEditorWithRuntime(Deps{}, errRT, root, target, 2); runErr == nil || !strings.Contains(runErr.Error(), "opening app.go") {
+		t.Fatalf("expected wrapped runGoto error, got %v", runErr)
+	}
 }
 
 func TestParseVSCodeStatusOutputAndGotoArgs(t *testing.T) {
