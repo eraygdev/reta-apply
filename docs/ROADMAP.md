@@ -9,12 +9,6 @@
 - [x] Patch history journaling with atomic file updates and rollback engine (`--undo`, `--redo`)
 - [x] Unit, simulation, and integration test suites with CI workflows
 
-## Phase 2: UX, Git Integration & Conflict Resolution
-- [ ] Three-way merge conflict resolver for codebases that shifted between prompt generation and apply review
-- [ ] Headless non-interactive application mode (`--yes` / `--force`) for CI and script execution
-- [ ] Hotkey support and dark/light theme persistence in Web Diff UI
-- [ ] Ephemeral clipboard HUD notifications (system tray / desktop toast notifications on patch detection)
-
 ## Host Integration Contract (Hooks for `reta`)
 - [x] Primary CLI dispatch handler for `reta apply ...` (`Execute`, `Run`, `RunWithDeps`)
 - [x] Dynamic shell completion hook (`Complete(ctx, words, cursorIdx)`) completing flags (`--undo`, `--redo`, `--stdin`, `--watch`, `--watch-*`) and file fallback

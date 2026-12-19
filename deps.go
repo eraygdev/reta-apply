@@ -162,6 +162,14 @@ func (d Deps) watchLockFile() (string, error) {
 	return filepath.Join(dir, "watch.lock"), nil
 }
 
+func (d Deps) watchPIDFile() (string, error) {
+	dir, err := d.cacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "watch.pid"), nil
+}
+
 func (d Deps) watchStartLockFile() (string, error) {
 	dir, err := d.cacheDir()
 	if err != nil {

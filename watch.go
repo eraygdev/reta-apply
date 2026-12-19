@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,6 +42,7 @@ const (
 	hudProfileDirName      = "hud-profile"
 	maxWatchLogBytes       = 512 * 1024
 	watchReadyTimeout      = 5 * time.Second
+	watchOrphanWaitTimeout = 1 * time.Second
 	watchReadyPollInterval = 50 * time.Millisecond
 	watchStopTimeout       = 1500 * time.Millisecond
 	maxWatchLogTailBytes   = 2048
@@ -307,13 +309,39 @@ func isWatchLockHeld(deps Deps) bool {
 }
 
 func isWatchStateAlive(st watchStateFile, deps Deps) bool {
-	if st.Port > 0 {
-		return pingWatchState(st)
+	if st.Port > 0 && pingWatchState(st) {
+		return true
 	}
 	if st.PID <= 0 || !isWatchProcessAlive(st.PID) {
 		return false
 	}
 	return isWatchLockHeld(deps)
+}
+
+func readWatchPIDFile(deps Deps) int {
+	pidPath, err := deps.watchPIDFile()
+	if err != nil {
+		return 0
+	}
+	raw, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+func resolveOrphanWatchPID(stPID int, deps Deps) int {
+	selfPID := os.Getpid()
+	for _, cand := range []int{readWatchPIDFile(deps), stPID, findOrphanWatchWorkerPID()} {
+		if cand > 0 && cand != selfPID && isWatchProcessAlive(cand) {
+			return cand
+		}
+	}
+	return 0
 }
 
 // IsWatcherRunning checks active clipboard watcher.
@@ -961,6 +989,14 @@ func RunWatchWithDeps(deps Deps) error {
 	}
 	defer releaseFileLock(lockFile)
 
+	if pidPath, pidErr := deps.watchPIDFile(); pidErr == nil {
+		if writeErr := writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n")); writeErr == nil {
+			defer func() {
+				_ = os.Remove(pidPath)
+			}()
+		}
+	}
+
 	token, err := GenerateSessionToken()
 	if err != nil {
 		return err
@@ -1068,13 +1104,24 @@ func StartBackgroundWatchWithDeps(shouldWaitReady bool, deps Deps) (pid int, isS
 		if isWatchStateAlive(st, deps) {
 			return st.PID, false, nil
 		}
-		cleanupOrphanWatcher(st.PID, deps)
+		cleanupOrphanWatcher(resolveOrphanWatchPID(st.PID, deps), deps)
 		_ = os.Remove(statePath)
+		if pidPath, pidErr := deps.watchPIDFile(); pidErr == nil {
+			_ = os.Remove(pidPath)
+		}
 	} else if isWatchLockHeld(deps) {
-		if existingPID, ready, _ := waitUntilWatchReady(deps, 0, watchReadyTimeout); ready {
+		if existingPID, ready, _ := waitUntilWatchReady(deps, 0, watchOrphanWaitTimeout); ready {
 			return existingPID, false, nil
 		}
-		return 0, false, fmt.Errorf("watcher lock is already held without active state")
+		if orphanPID := resolveOrphanWatchPID(0, deps); orphanPID > 0 {
+			cleanupOrphanWatcher(orphanPID, deps)
+			if pidPath, pidErr := deps.watchPIDFile(); pidErr == nil {
+				_ = os.Remove(pidPath)
+			}
+		}
+		if isWatchLockHeld(deps) {
+			return 0, false, fmt.Errorf("watcher lock is already held without active state")
+		}
 	}
 
 	childPID, err := spawnDetachedWatchProcess(deps)
@@ -1193,38 +1240,63 @@ func isWatcherStoppedForPID(st watchStateFile, deps Deps) bool {
 	return !isWatchProcessAlive(st.PID) && !isWatchLockHeld(deps)
 }
 
+func cleanupWatchFiles(statePath string, deps Deps) {
+	if statePath != "" {
+		_ = os.Remove(statePath)
+	}
+	if pidPath, err := deps.watchPIDFile(); err == nil {
+		_ = os.Remove(pidPath)
+	}
+}
+
+func stopWatcherByPID(pid int, statePath string, deps Deps) (bool, int, error) {
+	if pid <= 0 || pid == os.Getpid() || !isWatchProcessAlive(pid) {
+		cleanupWatchFiles(statePath, deps)
+		return false, 0, nil
+	}
+	if killErr := terminateWatchPID(pid); killErr != nil && isWatchProcessAlive(pid) {
+		return false, pid, fmt.Errorf("stopping watcher PID %d: %w", pid, killErr)
+	}
+	if !waitUntilCondition(watchStopTimeout, func() bool { return !isWatchProcessAlive(pid) && !isWatchLockHeld(deps) }) {
+		_ = forceKillWatchPID(pid)
+		if !waitUntilCondition(watchStopTimeout, func() bool { return !isWatchProcessAlive(pid) && !isWatchLockHeld(deps) }) {
+			return false, pid, fmt.Errorf("watcher PID %d did not exit", pid)
+		}
+	}
+	cleanupWatchFiles(statePath, deps)
+	return true, pid, nil
+}
+
 func stopBackgroundWatchWithClient(deps Deps, client *http.Client) (isStopped bool, pid int, err error) {
 	st, statePath, ok := readWatchState(deps)
 	if !ok {
-		if statePath != "" {
-			_ = os.Remove(statePath)
+		if isWatchLockHeld(deps) {
+			return stopWatcherByPID(resolveOrphanWatchPID(0, deps), statePath, deps)
 		}
+		cleanupWatchFiles(statePath, deps)
 		return false, 0, nil
 	}
 	if !isWatchStateAlive(st, deps) {
-		_ = os.Remove(statePath)
+		if isWatchLockHeld(deps) || (st.PID > 0 && st.PID != os.Getpid() && isWatchProcessAlive(st.PID)) {
+			return stopWatcherByPID(resolveOrphanWatchPID(st.PID, deps), statePath, deps)
+		}
+		cleanupWatchFiles(statePath, deps)
 		return false, 0, nil
 	}
 
 	if st.Port > 0 {
 		requestWatchHTTPShutdown(st, client)
 		if waitUntilCondition(watchStopTimeout, func() bool { return isWatcherStoppedForPID(st, deps) }) {
-			_ = os.Remove(statePath)
+			cleanupWatchFiles(statePath, deps)
 			return true, st.PID, nil
 		}
 	}
 
-	if killErr := terminateWatchPID(st.PID); killErr != nil && isWatchProcessAlive(st.PID) {
-		return false, st.PID, fmt.Errorf("stopping watcher PID %d: %w", st.PID, killErr)
+	targetPID := st.PID
+	if targetPID <= 0 || targetPID == os.Getpid() {
+		targetPID = resolveOrphanWatchPID(0, deps)
 	}
-	if !waitUntilCondition(watchStopTimeout, func() bool { return isWatcherStoppedForPID(st, deps) }) {
-		_ = forceKillWatchPID(st.PID)
-		if !waitUntilCondition(watchStopTimeout, func() bool { return isWatcherStoppedForPID(st, deps) }) {
-			return false, st.PID, fmt.Errorf("watcher PID %d did not exit", st.PID)
-		}
-	}
-	_ = os.Remove(statePath)
-	return true, st.PID, nil
+	return stopWatcherByPID(targetPID, statePath, deps)
 }
 
 func requestWatchHTTPShutdown(st watchStateFile, client *http.Client) {

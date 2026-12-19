@@ -146,9 +146,9 @@ func TestLocateMatchesSubspanDeletionAndFormatChanges(t *testing.T) {
 			wantScore:  exactMatchScore,
 		},
 		{
-			name: "partial deletion already removed reports already applied",
-			lang: "javascript",
-			src: "const APP_VERSION = 1;\n\nfunction setRightTab(tab) {\n  return tab;\n}\n",
+			name:       "partial deletion already removed reports already applied",
+			lang:       "javascript",
+			src:        "const APP_VERSION = 1;\n\nfunction setRightTab(tab) {\n  return tab;\n}\n",
 			find:       delFind,
 			replace:    delRep,
 			wantMethod: MethodAlreadyApplied,

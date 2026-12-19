@@ -48,6 +48,10 @@ func isWatchProcessAlive(pid int) bool {
 	return isWindowsPIDAlive(pid)
 }
 
+func findOrphanWatchWorkerPID() int {
+	return 0
+}
+
 func tryAcquireFileLock(path string) (*os.File, bool, error) {
 	f, err := openLockHandle(path)
 	if err != nil {

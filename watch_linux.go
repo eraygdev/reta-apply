@@ -12,8 +12,42 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+func findOrphanWatchWorkerPID() int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	selfPID := os.Getpid()
+	selfUID := uint32(os.Getuid())
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, convErr := strconv.Atoi(entry.Name())
+		if convErr != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		if info, infoErr := entry.Info(); infoErr == nil {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != selfUID {
+				continue
+			}
+		}
+		cmdBytes, cmdErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if cmdErr != nil {
+			continue
+		}
+		for _, arg := range bytes.Split(cmdBytes, []byte{0}) {
+			if string(arg) == FlagWatchWorker {
+				return pid
+			}
+		}
+	}
+	return 0
+}
 
 var (
 	xrandrGeomRE      = regexp.MustCompile(`(\d+)x(\d+)\+(-?\d+)\+(-?\d+)`)

@@ -54,6 +54,10 @@ const (
 	initialChangeCount   = -1
 )
 
+func findOrphanWatchWorkerPID() int {
+	return 0
+}
+
 func findOpenTerminalDirs(_ string) []string {
 	lsofBin, err := exec.LookPath("lsof")
 	if err != nil {

@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -504,4 +506,81 @@ func TestWatchCoordinatorSkipsAndWatchStatusHelpers(t *testing.T) {
 	if len(notices) != 2 || !strings.Contains(notices[0], "running") {
 		t.Fatalf("PrintWatchStatusWithDeps(running) = %v", notices)
 	}
+}
+
+func TestOrphanLockHelperProcess(t *testing.T) {
+	lockPath := os.Getenv("RETA_ORPHAN_LOCK_PATH")
+	if lockPath == "" {
+		return
+	}
+	f, acquired, err := tryAcquireFileLock(lockPath)
+	if err != nil || !acquired {
+		os.Exit(2)
+	}
+	defer releaseFileLock(f)
+	if pidPath := os.Getenv("RETA_ORPHAN_PID_PATH"); pidPath != "" {
+		_ = writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"))
+	}
+	if readyPath := os.Getenv("RETA_ORPHAN_READY_PATH"); readyPath != "" {
+		_ = os.WriteFile(readyPath, []byte("ready\n"), 0o644)
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func TestOrphanWatchStopAndRecoveryWithoutStateFile(t *testing.T) {
+	setupTestEnv(t)
+	deps := Deps{}
+
+	lockPath, err := deps.watchLockFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidPath, err := deps.watchPIDFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyPath := filepath.Join(t.TempDir(), "ready")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestOrphanLockHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"RETA_ORPHAN_LOCK_PATH="+lockPath,
+		"RETA_ORPHAN_PID_PATH="+pidPath,
+		"RETA_ORPHAN_READY_PATH="+readyPath,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	if !waitUntilCondition(3*time.Second, func() bool {
+		_, statErr := os.Stat(readyPath)
+		return statErr == nil && isWatchLockHeld(deps)
+	}) {
+		t.Fatal("orphan lock helper did not acquire lock")
+	}
+
+	stopped, stoppedPID, stopErr := StopBackgroundWatchWithDeps(deps)
+	if stopErr != nil || !stopped || stoppedPID != cmd.Process.Pid {
+		t.Fatalf("StopBackgroundWatchWithDeps(orphan) = (%v, %d, %v), want (true, %d, nil)", stopped, stoppedPID, stopErr, cmd.Process.Pid)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("orphan lock helper did not exit after StopBackgroundWatchWithDeps")
+	}
+	if isWatchLockHeld(deps) {
+		t.Fatal("expected watch lock released after orphan stop")
+	}
+	assertFileNotExists(t, pidPath)
 }
