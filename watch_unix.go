@@ -14,10 +14,17 @@ func configureDetachedCmd(cmd *exec.Cmd) {
 }
 
 func terminateWatchPID(pid int) error {
-	if pid <= 0 {
+	if pid <= 0 || pid == os.Getpid() {
 		return nil
 	}
 	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
+func forceKillWatchPID(pid int) error {
+	if pid <= 0 || pid == os.Getpid() {
+		return nil
+	}
+	return syscall.Kill(pid, syscall.SIGKILL)
 }
 
 func isWatchProcessAlive(pid int) bool {

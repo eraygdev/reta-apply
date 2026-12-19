@@ -155,13 +155,36 @@ func writePrivateJSON(path string, value any) error {
 }
 
 func writeFileWithDir(path string, content []byte, perm os.FileMode) error {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
 			return fmt.Errorf("creating directory for %s: %w", path, err)
 		}
 	}
-	if err := os.WriteFile(path, content, perm); err != nil {
+	tmp, err := os.CreateTemp(dir, ".reta-apply-*")
+	if err != nil {
+		return fmt.Errorf("creating temp file for %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(content); err != nil {
+		cleanup()
 		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return fmt.Errorf("setting permissions on %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("closing %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replacing %s: %w", path, err)
 	}
 	return nil
 }

@@ -185,8 +185,11 @@ func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) e
 	}
 }
 
+const waylandWaitDelay = 500 * time.Millisecond
+
 func runWaylandWatch(ctx context.Context, wlPaste string, onEvent func(isCopyEvent bool)) bool {
 	cmd := exec.CommandContext(ctx, wlPaste, "--watch", "sh", "-c", "printf '\\n'")
+	cmd.WaitDelay = waylandWaitDelay
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return false

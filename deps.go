@@ -2,6 +2,7 @@ package apply
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -47,7 +48,11 @@ type WatchStatus struct {
 
 // Deps injects host toolkit integrations.
 type Deps struct {
+	Stdout               io.Writer
+	Stderr               io.Writer
+	Stdin                io.Reader
 	ReadClipboard        func() (string, error)
+	CheckClipboard       func() (tool string, isAvailable bool)
 	Config               func() RuntimeConfig
 	IsProjectSigned      func(dir string) bool
 	RequireProjectSigned func(dir string) error
@@ -55,7 +60,31 @@ type Deps struct {
 	TerminalsDir         func() (string, error)
 	WorkerArgs           []string
 	NotifyOK             func(msg string)
+	NotifyWarn           func(msg string)
+	NotifyErr            func(msg string)
 	NotifyDim            func(msg string)
+	NextSteps            func(steps []string)
+}
+
+func (d Deps) stdout() io.Writer {
+	if d.Stdout != nil {
+		return d.Stdout
+	}
+	return os.Stdout
+}
+
+func (d Deps) stderr() io.Writer {
+	if d.Stderr != nil {
+		return d.Stderr
+	}
+	return os.Stderr
+}
+
+func (d Deps) stdin() io.Reader {
+	if d.Stdin != nil {
+		return d.Stdin
+	}
+	return os.Stdin
 }
 
 func (d Deps) readClipboard() (string, error) {
@@ -175,7 +204,23 @@ func (d Deps) notifyOK(msg string) {
 		d.NotifyOK(msg)
 		return
 	}
-	fmt.Printf("  OK    %s\n", msg)
+	fmt.Fprintf(d.stdout(), "  OK    %s\n", msg)
+}
+
+func (d Deps) notifyWarn(msg string) {
+	if d.NotifyWarn != nil {
+		d.NotifyWarn(msg)
+		return
+	}
+	fmt.Fprintf(d.stderr(), "  WARN  %s\n", msg)
+}
+
+func (d Deps) notifyErr(msg string) {
+	if d.NotifyErr != nil {
+		d.NotifyErr(msg)
+		return
+	}
+	fmt.Fprintf(d.stderr(), "  ERR   %s\n", msg)
 }
 
 func (d Deps) notifyDim(msg string) {
@@ -183,5 +228,19 @@ func (d Deps) notifyDim(msg string) {
 		d.NotifyDim(msg)
 		return
 	}
-	fmt.Printf("  %s\n", msg)
+	fmt.Fprintf(d.stdout(), "  %s\n", msg)
+}
+
+func (d Deps) nextSteps(steps []string) {
+	if len(steps) == 0 {
+		return
+	}
+	if d.NextSteps != nil {
+		d.NextSteps(steps)
+		return
+	}
+	fmt.Fprintln(d.stdout(), "\nNext steps:")
+	for _, s := range steps {
+		fmt.Fprintf(d.stdout(), "  → %s\n", s)
+	}
 }

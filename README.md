@@ -73,10 +73,11 @@ func main() {
 
 Key entrypoints by workflow:
 
+- **CLI & host hooks:** `Execute`, `Run`, `RunWithDeps`, `Complete`, `Diagnose`, `ShouldSkipTemplateNotice`, `SetHUDWithDeps`, `RestartArgs`
 - **Parse & match:** `ParseMarkdown`, `LocateMatches`, `AnalyzeWorkspaceWithDeps`
 - **Apply & history:** `ApplySelectedWithScope`, `UndoScopeWithDeps`, `RedoScopeWithDeps`
 - **Web Diff UI:** `StartInteractiveUIWithDeps`
-- **HUD watcher:** `RunWatchWithDeps`, `StartBackgroundWatchWithDeps`, `StopBackgroundWatchWithDeps`, `GetWatchStatusWithDeps`
+- **HUD watcher:** `RunWatchWithDeps`, `StartWatcher`, `StopWatcher`, `WatcherStatus`
 
 ## Testing
 

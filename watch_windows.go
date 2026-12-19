@@ -27,7 +27,7 @@ func configureDetachedCmd(cmd *exec.Cmd) {
 }
 
 func terminateWatchPID(pid int) error {
-	if pid <= 0 {
+	if pid <= 0 || pid == os.Getpid() {
 		return nil
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(pid))
@@ -38,6 +38,10 @@ func terminateWatchPID(pid int) error {
 		_ = windows.CloseHandle(h)
 	}()
 	return windows.TerminateProcess(h, 0)
+}
+
+func forceKillWatchPID(pid int) error {
+	return terminateWatchPID(pid)
 }
 
 func isWatchProcessAlive(pid int) bool {
