@@ -638,7 +638,8 @@ button.primary.has-risk:hover:not(:disabled) {
 }
 
 .btn-apply-one,
-.btn-copy-code,
+.btn-copy-old,
+.btn-copy-new,
 .btn-raw-code,
 .btn-copy-raw {
   padding: 4px 10px;

@@ -1029,13 +1029,24 @@ function buildCardElement(op, inGroup) {
     }
   }
 
-  var copyCodeHtml = "";
-  if (!isApplied && op.tier === "red" && op.replace) {
-    copyCodeHtml =
-      '<button type="button" class="btn-copy-code" data-id="' +
-      op.id +
-      '" onclick="copyReplaceCode(this)">Copy New Code</button>';
-  }
+  var oldCodeText = getOldCodeText(op, cand);
+  var newCodeText = getNewCodeText(op);
+  var copyOldHtml =
+    '<button type="button" class="btn-copy-old" data-id="' +
+    op.id +
+    '" onclick="copyOldCode(this)"' +
+    (oldCodeText ? "" : " disabled") +
+    ' title="' +
+    (oldCodeText ? "Copy old code to clipboard" : "No old code available") +
+    '">Copy Old</button>';
+  var copyNewHtml =
+    '<button type="button" class="btn-copy-new" data-id="' +
+    op.id +
+    '" onclick="copyNewCode(this)"' +
+    (newCodeText ? "" : " disabled") +
+    ' title="' +
+    (newCodeText ? "Copy new code to clipboard" : "No new code available") +
+    '">Copy New</button>';
 
   var rawBtnHtml = rawText
     ? '<button type="button" class="btn-raw-code' +
@@ -1062,7 +1073,8 @@ function buildCardElement(op, inGroup) {
     "</div>" +
     '<div class="card-right">' +
     selectorHtml +
-    copyCodeHtml +
+    copyOldHtml +
+    copyNewHtml +
     rawBtnHtml +
     '<button type="button" class="btn-apply-one" data-id="' +
     op.id +
@@ -1087,10 +1099,50 @@ function buildCardElement(op, inGroup) {
   return card;
 }
 
-function copyReplaceCode(btn) {
+function getCardActiveCandidate(op) {
+  if (!op || !op.candidates || op.candidates.length === 0) return null;
+  var candIdx = selectedCand[op.id] || 0;
+  if (candIdx >= op.candidates.length) candIdx = 0;
+  return op.candidates[candIdx];
+}
+
+function getOldCodeText(op, cand) {
+  if (!op) return "";
+  var isApplied = !!appliedMap[op.id];
+  if (!isApplied && op.tier !== "blue" && cand && cand.matched_text) {
+    return cand.matched_text;
+  }
+  if (op.find) {
+    return op.find;
+  }
+  if (
+    op.kind === "write_file" &&
+    op.tier === "blue" &&
+    cand &&
+    cand.matched_text
+  ) {
+    return cand.matched_text;
+  }
+  return "";
+}
+
+function getNewCodeText(op) {
+  if (!op) return "";
+  return op.replace || "";
+}
+
+function copyOldCode(btn) {
   var op = findOpById(btn.dataset.id);
-  if (!op || !op.replace) return;
-  copyTextToClipboard(op.replace, "Copied replacement code to clipboard.");
+  var text = getOldCodeText(op, getCardActiveCandidate(op));
+  if (!text) return;
+  copyTextToClipboard(text, "Copied old code to clipboard.");
+}
+
+function copyNewCode(btn) {
+  var op = findOpById(btn.dataset.id);
+  var text = getNewCodeText(op);
+  if (!text) return;
+  copyTextToClipboard(text, "Copied new code to clipboard.");
 }
 
 function render() {
@@ -1240,6 +1292,8 @@ function handleTierApplyClick() {
 function applySelected() {
   if (isBusy || !analysisData) return;
   var selected = {};
+  var redOps = [];
+  var nonRedCount = 0;
   analysisData.operations.forEach(function (op) {
     if (
       !appliedMap[op.id] &&
@@ -1248,8 +1302,17 @@ function applySelected() {
       checkedMap[op.id]
     ) {
       selected[op.id] = selectedCand[op.id] || 0;
+      if (op.tier === "red") {
+        redOps.push(op);
+      } else {
+        nonRedCount++;
+      }
     }
   });
+  if (redOps.length > 0) {
+    openForceModal(selected, redOps, nonRedCount, 0);
+    return;
+  }
   sendApply(
     selected,
     document.getElementById("applySelectedBtn"),

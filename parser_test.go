@@ -238,4 +238,23 @@ func TestParseMarkdownUnlabeledUnclosedAndSectionResets(t *testing.T) {
 	if len(elided) != 1 || !elided[0].HasElision {
 		t.Fatalf("expected HasElision=true, got %+v", elided)
 	}
+
+	numericMD := "v1.0:\n```go\nfunc ok() {}\n```\n"
+	numericOps := ParseMarkdown(numericMD)
+	if len(numericOps) != 1 || numericOps[0].FilePath != "" {
+		t.Fatalf("numeric header should not resolve as FilePath: %+v", numericOps)
+	}
+
+	multiDiffMD := "```diff\n" +
+		"diff --git a/created.go b/created.go\n" +
+		"--- /dev/null\n+++ b/created.go\n" +
+		"@@ -0,0 +1,1 @@\n+package created\n" +
+		"diff --git a/updated.go b/updated.go\n" +
+		"+++ b/updated.go\n" +
+		"@@ -1,1 +1,1 @@\n-oldLine()\n\n+newLine()\n" +
+		"```\n"
+	multiDiffOps := ParseMarkdown(multiDiffMD)
+	if len(multiDiffOps) != 2 || multiDiffOps[0].Kind != OpWriteFile || multiDiffOps[1].Kind != OpReplace {
+		t.Fatalf("multiDiffOps = %+v, want [write_file, replace]", multiDiffOps)
+	}
 }

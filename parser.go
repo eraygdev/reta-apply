@@ -437,7 +437,7 @@ func (p *markdownParser) processFence(fence fencedBlock) {
 		p.pendingLabel = ""
 		p.pendingLabelRaw = ""
 	case labelReplace:
-		p.applyReplaceLabel(fence, filePath, p.pendingLabelRaw)
+		p.applyReplaceLabel(fence, filePath, candFiles, p.pendingLabelRaw)
 	case labelDelete:
 		p.flushPendingFind()
 		p.recordOp(ParsedOp{
@@ -549,18 +549,19 @@ func (p *markdownParser) setPendingFind(spec pendingFindSpec) {
 	p.pendingLang = spec.fence.Lang
 }
 
-func (p *markdownParser) applyReplaceLabel(fence fencedBlock, filePath, replaceLabelRaw string) {
+func (p *markdownParser) applyReplaceLabel(fence fencedBlock, filePath string, candFiles []string, replaceLabelRaw string) {
 	replaceRaw := joinLabeledBlock(replaceLabelRaw, fence.Raw)
 	if !p.hasPendingFind {
 		p.recordOp(ParsedOp{
-			Index:       len(p.ops) + 1,
-			FilePath:    filePath,
-			Language:    DetectLanguage(filePath, fence.Lang),
-			Kind:        OpWriteFile,
-			Replace:     fence.Body,
-			RawMarkdown: withFileHeaderRaw(p.currentFileRaw, replaceRaw),
-			HasElision:  HasElision(fence.Body),
-			Warnings:    []string{"Replace block had no preceding Find block; treated as full-file write."},
+			Index:          len(p.ops) + 1,
+			FilePath:       filePath,
+			CandidateFiles: cloneMultiCandidates(candFiles),
+			Language:       DetectLanguage(filePath, fence.Lang),
+			Kind:           OpWriteFile,
+			Replace:        fence.Body,
+			RawMarkdown:    withFileHeaderRaw(p.currentFileRaw, replaceRaw),
+			HasElision:     HasElision(fence.Body),
+			Warnings:       []string{"Replace block had no preceding Find block; treated as full-file write."},
 		})
 		p.pendingLabel = ""
 		p.pendingLabelRaw = ""
@@ -835,6 +836,9 @@ func looksLikePath(tok string) bool {
 	// Reject bare file extensions.
 	if strings.HasPrefix(base, ".") && strings.Count(base, ".") == 1 {
 		return knownDotfiles[base]
+	}
+	if isNumericExtension(cleaned) {
+		return false
 	}
 	ext := filepath.Ext(cleaned)
 	return len(ext) >= minPathExtLength && len(ext) <= maxPathExtLength
@@ -1550,14 +1554,27 @@ func parseUnifiedDiff(in diffParseInput) []ParsedOp {
 
 	for i := 0; i < len(lines); {
 		line := lines[i]
+		if strings.HasPrefix(line, "diff --git ") {
+			oldPath = ""
+			newPath = ""
+			oldHeaderLine = ""
+			newHeaderLine = ""
+			i++
+			continue
+		}
 		if strings.HasPrefix(line, diffOldFilePrefix) {
 			oldPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffOldFilePrefix), "a/")
+			newPath = ""
 			oldHeaderLine = line
 			newHeaderLine = ""
 			i++
 			continue
 		}
 		if strings.HasPrefix(line, diffNewFilePrefix) {
+			if newHeaderLine != "" {
+				oldPath = ""
+				oldHeaderLine = ""
+			}
 			newPath = parseDiffHeaderPath(strings.TrimPrefix(line, diffNewFilePrefix), diffStripPrefix)
 			newHeaderLine = line
 			if newPath == diffDevNull && oldPath != "" && oldPath != diffDevNull {
@@ -1664,7 +1681,9 @@ func collectDiffHunk(lines []string, startIdx, oldRem, newRem int, hasCounts boo
 			!strings.HasPrefix(line, "+") &&
 			!strings.HasPrefix(line, " ") &&
 			line != diffNoNewlineMeta {
-			break
+			if line != "" || !hasPendingDiffChangesInHunk(lines, idx+1) {
+				break
+			}
 		}
 		switch {
 		case strings.HasPrefix(line, "-"):
@@ -1697,4 +1716,24 @@ func collectDiffHunk(lines []string, startIdx, oldRem, newRem int, hasCounts boo
 		idx++
 	}
 	return strings.Join(findLines, "\n"), strings.Join(replaceLines, "\n"), idx
+}
+
+func hasPendingDiffChangesInHunk(lines []string, startIdx int) bool {
+	for i := startIdx; i < len(lines); i++ {
+		ln := lines[i]
+		if strings.HasPrefix(ln, diffHunkPrefix) ||
+			strings.HasPrefix(ln, "diff --git ") ||
+			strings.HasPrefix(ln, "index ") ||
+			strings.HasPrefix(ln, diffOldFilePrefix) ||
+			strings.HasPrefix(ln, diffNewFilePrefix) {
+			return false
+		}
+		if strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-") {
+			return true
+		}
+		if ln != "" && !strings.HasPrefix(ln, " ") && ln != diffNoNewlineMeta {
+			return false
+		}
+	}
+	return false
 }

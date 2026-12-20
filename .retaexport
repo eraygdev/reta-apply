@@ -3,8 +3,8 @@
 # reta-export-schema: v3
 # Run:    make export[-code|-docs|-test|-<name>][-c]  (-c copies output to clipboard)
 # Blocks: ##NEW <name> (-> export_<name>.md) | ##NEWTREE <name> (-> tree_<name>.md)
-# Rules:  ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
-# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > INCLUDE)
+# Rules:  ##ONLY [FLAGS] | ##INCLUDE [FLAGS] | ##DETAILED [FLAGS] | ##HIDDEN [FLAGS] | ##TREE <name>
+# Flags:  ALL CODE DOCS TESTS (combinable, default: ALL; priority: HIDDEN > DETAILED > ONLY/INCLUDE)
 # Paths:  files/dirs/globs below rules; ##INCLUDE & ##NEWTREE force-include listed paths
 # Tree:   excluded exts summarize inline (e.g. 3 .png, 4 .svg, +6 · 1450 bytes)
 # ===========

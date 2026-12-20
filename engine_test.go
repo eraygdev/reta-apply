@@ -224,3 +224,62 @@ func TestScopedUndoRedoSyncPruningAndOverlaps(t *testing.T) {
 		t.Fatalf("undo history len = %d, want capped at %d", len(idx.Undo), maxUndoSteps)
 	}
 }
+
+func TestAnalyzeBothFindAndReplaceElsewhereAndBinaryAndReplaceAllOverlap(t *testing.T) {
+	setupTestEnv(t)
+	root := setupApplyWorkspace(t, map[string]string{
+		"demo.go": "package main\n\nfunc a() int {\n\tx := oldCall(1)\n\treturn x + 1\n}\n\nfunc b() int {\n\tx := newCall(2)\n\treturn x + 2\n}\n",
+		"bin.dat": "abc\x00def",
+	})
+
+	if _, _, err := resolveSafeProjectPath(root, "/etc/passwd"); err == nil {
+		t.Fatal("expected absolute path to be rejected by resolveSafeProjectPath")
+	}
+
+	ops := []ParsedOp{
+		{
+			Index:    1,
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     "x := oldCall(1)\nreturn x + 1",
+			Replace:  "x := newCall(2)\nreturn x + 2",
+		},
+		{
+			Index:    2,
+			FilePath: "bin.dat",
+			Kind:     OpWriteFile,
+			Replace:  "plain",
+		},
+		{
+			Index:    3,
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplaceAll,
+			Find:     "x :=",
+			Replace:  "y :=",
+		},
+		{
+			Index:    4,
+			FilePath: "demo.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     "x := newCall(2)",
+			Replace:  "z := newCall(2)",
+		},
+	}
+
+	res, err := AnalyzeWorkspaceWithDeps(root, ops, ScopeWeb, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Operations[0].Tier != TierYellow || len(res.Operations[0].Warnings) == 0 {
+		t.Fatalf("op1 = %+v, want yellow with elsewhere-replace warning", res.Operations[0])
+	}
+	if res.Operations[1].Tier != TierRed || !res.Operations[1].Blocked {
+		t.Fatalf("op2 binary write = %+v, want blocked red", res.Operations[1])
+	}
+	if res.Operations[3].Tier != TierYellow {
+		t.Fatalf("op4 overlapping replace_all second match = %+v, want yellow", res.Operations[3])
+	}
+}

@@ -1,10 +1,12 @@
 (function (global) {
   function escapeHtml(str) {
-    return (str || "")
+    var s = str === null || str === undefined ? "" : String(str);
+    return s
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function getSessionToken() {

@@ -219,7 +219,10 @@ func watchClipboardEvents(ctx context.Context, onEvent func(isCopyEvent bool)) e
 	}
 }
 
-const waylandWaitDelay = 500 * time.Millisecond
+const (
+	waylandWaitDelay    = 500 * time.Millisecond
+	waylandStartupGrace = 500 * time.Millisecond
+)
 
 func runWaylandWatch(ctx context.Context, wlPaste string, onEvent func(isCopyEvent bool)) bool {
 	cmd := exec.CommandContext(ctx, wlPaste, "--watch", "sh", "-c", "printf '\\n'")
@@ -228,6 +231,7 @@ func runWaylandWatch(ctx context.Context, wlPaste string, onEvent func(isCopyEve
 	if err != nil {
 		return false
 	}
+	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		return false
 	}
@@ -239,7 +243,7 @@ func runWaylandWatch(ctx context.Context, wlPaste string, onEvent func(isCopyEve
 		if len(findOpenTerminalDirs("")) == 0 {
 			continue
 		}
-		onEvent(true)
+		onEvent(time.Since(startedAt) >= waylandStartupGrace)
 	}
 	_ = cmd.Wait()
 	return ctx.Err() != nil

@@ -247,3 +247,29 @@ func TestBuildUnifiedDiffSmallAndLargeHirschberg(t *testing.T) {
 		t.Fatalf("expected Hirschberg diff output, got %d lines", len(large))
 	}
 }
+
+func TestLocateMatchesWhenBothFindAndReplaceExistElsewhere(t *testing.T) {
+	src := "package main\n\n" +
+		"func first() int {\n\tx := computeOld(1)\n\treturn x + 1\n}\n\n" +
+		"func second() int {\n\tx := computeNew(2)\n\treturn x + 2\n}\n"
+
+	exactMeta := locateMatchesWithMeta(src, ParsedOp{
+		Language: "go",
+		Kind:     OpReplace,
+		Find:     "x := computeOld(1)\nreturn x + 1",
+		Replace:  "x := computeNew(2)\nreturn x + 2",
+	}, true)
+	if exactMeta.method != MethodIndent || exactMeta.score != exactMatchScore || !exactMeta.hasElsewhereReplace {
+		t.Fatalf("expected exact/indent find with hasElsewhereReplace=true, got %+v", exactMeta)
+	}
+
+	fuzzyMeta := locateMatchesWithMeta(src, ParsedOp{
+		Language: "go",
+		Kind:     OpReplace,
+		Find:     "x := computeOld(1)\ny := extraCall()\nreturn x + 1",
+		Replace:  "x := computeNew(2)\nreturn x + 2",
+	}, true)
+	if fuzzyMeta.method != MethodFuzzy || !fuzzyMeta.hasElsewhereReplace {
+		t.Fatalf("expected fuzzy find instead of already_applied when replace exists elsewhere, got %+v", fuzzyMeta)
+	}
+}

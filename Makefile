@@ -19,33 +19,29 @@ endif
 include $(RETA_BASE)
 
 # Inherited base targets (from ~/.reta/lib/base.mk):
-#   help           Show all targets (base + project)                                 -> make help (default)
-#   help-base      Show only base targets                                            -> make help-base
-#   help-project   Show only project-specific targets                                -> make help-project
-#   up             Start the stack                                                   -> docker compose up -d
-#   down           Stop the stack                                                    -> docker compose down
-#   restart        Restart services                                                  -> docker compose restart
-#   rebuild        Rebuild and restart (force-recreate)                              -> docker compose up -d --build --force-recreate
-#   ps             Show service status                                               -> docker compose ps
-#   sh             Open shell in a container (make sh SERVICE=api)                   -> docker compose exec $(SERVICE) sh
-#   logs           Stream logs (this terminal)                                       -> docker compose logs -f --tail 50
-#   logs-all       Stream logs from all services (no prefix)                         -> docker compose logs --no-log-prefix -f --tail 50
-#   logs-t         Stream logs in a new terminal tab                                 -> open terminal tab running docker compose logs -f --tail 50
-#   logs-errors    Stream only errors (live filter)                                  -> docker compose logs -f --tail 0 | grep -iE "error|fatal|exception|traceback"
-#   logs-warn      Stream only warnings (live filter)                                -> docker compose logs -f --tail 0 | grep -iE "warn"
-#   clean          Remove Python caches                                              -> delete __pycache__, *.pyc, .pytest_cache, coverage
-#   clean-docker   Safe docker prune (volumes preserved)                             -> docker builder prune -f && docker image prune -f && docker container prune -f
-#   export         Export source for AI context (DIR=$(DIR))                         -> reta export --dir $(DIR)
-#   clean-export   Remove old export and regenerate (DIR=$(DIR))                     -> reta export --dir $(DIR) --clean
-#   export-c       Export source and copy export file to clipboard (DIR=$(DIR))      -> reta export --dir $(DIR) && reta c export
-#   export-code    Export source code only, excluding tests and README (DIR=$(DIR))  -> reta export --dir $(DIR) --code
-#   export-code-c  Export source code only and copy to clipboard (DIR=$(DIR))        -> reta export --dir $(DIR) --code && reta c export
-#   clean-exports  Delete all files inside exports/ (with confirmation)              -> reta export --dir $(DIR) --clean-exports
-#   git-sync       Fetch, rebase, delete gone branches                               -> git fetch --prune && git pull --rebase (deletes gone branches)
-#   git-status     Short git status                                                  -> git status -sb
-#   check-secrets  Scan repo for tracked .env files and leaked secrets               -> reta check-secrets
-#   check          Run linters (ruff, mypy) and test suite                           -> check.sh (ruff, mypy, $(TEST_CMD))
-#   test           Run test suite (uses TEST_CMD)                                    -> check.sh --test-only ($(TEST_CMD))
+#   help           Show all targets (base + project)                    -> make help (default)
+#   help-base      Show only base targets                               -> make help-base
+#   help-project   Show only project-specific targets                   -> make help-project
+#   up             Start the stack                                      -> docker compose up -d
+#   down           Stop the stack                                       -> docker compose down
+#   restart        Restart services                                     -> docker compose restart
+#   rebuild        Rebuild and restart (force-recreate)                 -> docker compose up -d --build --force-recreate
+#   ps             Show service status                                  -> docker compose ps
+#   sh             Open shell in a container (make sh SERVICE=api)      -> docker compose exec $(SERVICE) sh
+#   logs           Stream logs (this terminal)                          -> docker compose logs -f --tail 50
+#   logs-all       Stream logs from all services (no prefix)            -> docker compose logs --no-log-prefix -f --tail 50
+#   logs-t         Stream logs in a new terminal tab                    -> open terminal tab running docker compose logs -f --tail 50
+#   logs-errors    Stream only errors (live filter)                     -> docker compose logs -f --tail 0 | grep -iE "error|fatal|exception|traceback"
+#   logs-warn      Stream only warnings (live filter)                   -> docker compose logs -f --tail 0 | grep -iE "warn"
+#   clean          Safe system and cache cleanup                        -> reta clean $(ARGS)
+#   clean-docker   Safe docker prune (volumes preserved)                -> docker builder prune -f && docker image prune -f && docker container prune -f
+#   port           Inspect listening ports or manage Docker containers  -> reta port $(ARGS)
+#   export         Export source for AI context (DIR=$(DIR))            -> reta export --dir $(DIR)
+#   git-sync       Fetch, rebase, delete gone branches                  -> git fetch --prune && git pull --rebase (deletes gone branches)
+#   git-status     Short git status                                     -> git status -sb
+#   check-secrets  Scan repo for tracked .env files and leaked secrets  -> reta check-secrets
+#   check          Run linters (ruff, mypy) and test suite              -> check.sh (ruff, mypy, $(TEST_CMD))
+#   test           Run test suite (uses TEST_CMD)                       -> check.sh --test-only ($(TEST_CMD))
 # ===========
 
 # ===========================================================================

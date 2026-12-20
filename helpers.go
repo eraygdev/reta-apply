@@ -155,6 +155,9 @@ func writePrivateJSON(path string, value any) error {
 }
 
 func writeFileWithDir(path string, content []byte, perm os.FileMode) error {
+	if perm == 0 {
+		perm = defaultFilePerm
+	}
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, defaultDirPerm); err != nil {
@@ -209,6 +212,9 @@ func writePrivateFile(path string, content []byte) error {
 func resolvePathWithinRoot(req pathCheckRequest) (resolvedRoot, absPath, relPosix string, err error) {
 	resolvedRoot = resolveAbs(req.root)
 	candidate := filepath.Clean(req.rawPath)
+	if !req.shouldAllowAbs && (filepath.IsAbs(candidate) || strings.HasPrefix(candidate, string(filepath.Separator))) {
+		return "", "", "", fmt.Errorf("path '%s' escapes project root", req.rawPath)
+	}
 	if !req.shouldAllowAbs || !filepath.IsAbs(candidate) {
 		candidate = filepath.Clean(filepath.Join(resolvedRoot, candidate))
 	}

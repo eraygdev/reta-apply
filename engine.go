@@ -258,8 +258,9 @@ func AnalyzeWorkspace(root string, rawOps []ParsedOp) (AnalyzeResult, error) {
 }
 
 type diskFileState struct {
-	Text   string
-	Exists bool
+	Text     string
+	Exists   bool
+	IsBinary bool
 }
 
 type workspaceIndex struct {
@@ -325,7 +326,12 @@ func (wt *workspaceTracker) loadDisk(absPath string) (diskFileState, error) {
 		}
 		return diskFileState{}, fmt.Errorf("reading %s: %w", absPath, err)
 	}
-	fileState := diskFileState{Text: normalizeText(string(rawBytes)), Exists: true}
+	var fileState diskFileState
+	if isBinaryBytes(rawBytes) {
+		fileState = diskFileState{Exists: true, IsBinary: true}
+	} else {
+		fileState = diskFileState{Text: normalizeText(string(rawBytes)), Exists: true}
+	}
 	wt.diskFiles[absPath] = fileState
 	if _, exists := wt.virtualFiles[absPath]; !exists {
 		wt.virtualFiles[absPath] = fileState
@@ -778,10 +784,14 @@ func applyMatchResults(analyzed *AnalyzedOp, spec matchOutcomeSpec) {
 	}
 }
 
-func applyPatchSafeguards(analyzed *AnalyzedOp, op ParsedOp, targetText string, cands []MatchCandidate, method MatchMethod, baseYellow bool) bool {
+func applyPatchSafeguards(analyzed *AnalyzedOp, op ParsedOp, targetText string, cands []MatchCandidate, method MatchMethod, baseYellow, hasElsewhereReplace bool) bool {
 	shouldForceYellow := baseYellow
 	if method == MethodAlreadyApplied || len(cands) == 0 {
 		return shouldForceYellow
+	}
+	if hasElsewhereReplace {
+		shouldForceYellow = true
+		analyzed.Warnings = appendUniqueWarning(analyzed.Warnings, "Replacement code also exists elsewhere in this file; verify before applying.")
 	}
 	if op.Kind != OpWriteFile && op.Kind != OpDeleteFile && isTrivialSearchAnchor(op.Find, op.Language) {
 		shouldForceYellow = true
@@ -817,6 +827,13 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	vState, vErr := tracker.currentVirtual(in.target.absPath)
 	isVirtualValid := vErr == nil && vState.Exists
 
+	if in.target.diskState.IsBinary && (!hasVirtual || !isVirtualValid) {
+		in.analyzed.Tier = TierRed
+		in.analyzed.Blocked = true
+		in.analyzed.Reason = fmt.Sprintf("File '%s' appears to be binary; patching is blocked.", in.target.relPath)
+		return
+	}
+
 	if hasVirtual && !isVirtualValid {
 		authors := tracker.virtualAuthors[in.target.absPath]
 		in.analyzed.Tier = TierRed
@@ -835,68 +852,65 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 	if isVirtualReplaced && isVirtualValid {
 		authors := tracker.virtualAuthors[in.target.absPath]
 		in.analyzed.DependsOn = append([]string(nil), authors...)
-		vCands, vScore, vMethod, vReason := LocateMatches(vState.Text, in.op)
-		if vMethod == MethodAlreadyApplied {
+		vRes := locateMatchesWithMeta(vState.Text, in.op, true)
+		if vRes.method == MethodAlreadyApplied {
 			applyMatchResults(in.analyzed, matchOutcomeSpec{
 				op:                in.op,
-				candidates:        vCands,
-				bestScore:         vScore,
-				method:            vMethod,
+				candidates:        vRes.candidates,
+				bestScore:         vRes.score,
+				method:            vRes.method,
 				reason:            "Already applied after earlier edit in this message.",
 				shouldForceYellow: true,
 			})
 			return
 		}
-		if len(vCands) > 0 {
+		if len(vRes.candidates) > 0 {
 			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings, dependencyWarning(authors))
 		}
-		shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
+		shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vRes.candidates, vRes.method, true, vRes.hasElsewhereReplace)
 		applyMatchResults(in.analyzed, matchOutcomeSpec{
 			op:                in.op,
-			candidates:        vCands,
-			bestScore:         vScore,
-			method:            vMethod,
-			reason:            vReason,
+			candidates:        vRes.candidates,
+			bestScore:         vRes.score,
+			method:            vRes.method,
+			reason:            vRes.reason,
 			shouldForceYellow: shouldForceYellow,
 		})
 		return
 	}
 
-	var diskCands []MatchCandidate
-	diskScore := 0
-	diskMethod := MethodNone
-	diskReason := ""
+	var diskRes matchResultMeta
 	if in.target.diskState.Exists {
-		diskCands, diskScore, diskMethod, diskReason = LocateMatches(in.target.diskState.Text, in.op)
+		diskRes = locateMatchesWithMeta(in.target.diskState.Text, in.op, true)
 	}
 
 	needsVirtualFallback := hasVirtual && isVirtualValid && (!in.target.diskState.Exists ||
-		(diskMethod != MethodAlreadyApplied && (len(diskCands) == 0 || diskScore < minYellowScore)))
+		(diskRes.method != MethodAlreadyApplied && (len(diskRes.candidates) == 0 || diskRes.score < minYellowScore)))
 
 	if needsVirtualFallback {
-		vCands, vScore, vMethod, vReason := LocateMatches(vState.Text, in.op)
-		if vMethod == MethodAlreadyApplied || (len(vCands) > 0 && vScore >= minYellowScore) || (!in.target.diskState.Exists && len(vCands) > 0) {
+		vRes := locateMatchesWithMeta(vState.Text, in.op, true)
+		if vRes.method == MethodAlreadyApplied || (len(vRes.candidates) > 0 && vRes.score >= minYellowScore) || (!in.target.diskState.Exists && len(vRes.candidates) > 0) {
 			authors := tracker.virtualAuthors[in.target.absPath]
 			in.analyzed.DependsOn = append([]string(nil), authors...)
-			if vMethod == MethodAlreadyApplied {
+			if vRes.method == MethodAlreadyApplied {
 				applyMatchResults(in.analyzed, matchOutcomeSpec{
 					op:                in.op,
-					candidates:        vCands,
-					bestScore:         vScore,
-					method:            vMethod,
+					candidates:        vRes.candidates,
+					bestScore:         vRes.score,
+					method:            vRes.method,
 					reason:            "Already applied after earlier edit in this message.",
 					shouldForceYellow: true,
 				})
 				return
 			}
 			in.analyzed.Warnings = appendUniqueWarning(in.analyzed.Warnings, dependencyWarning(authors))
-			shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vCands, vMethod, true)
+			shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, vState.Text, vRes.candidates, vRes.method, true, vRes.hasElsewhereReplace)
 			applyMatchResults(in.analyzed, matchOutcomeSpec{
 				op:                in.op,
-				candidates:        vCands,
-				bestScore:         vScore,
-				method:            vMethod,
-				reason:            vReason,
+				candidates:        vRes.candidates,
+				bestScore:         vRes.score,
+				method:            vRes.method,
+				reason:            vRes.reason,
 				shouldForceYellow: shouldForceYellow,
 			})
 			return
@@ -910,8 +924,9 @@ func analyzePatchOp(tracker *workspaceTracker, in patchAnalysisInput) {
 		return
 	}
 
+	diskCands, diskScore, diskMethod, diskReason := diskRes.candidates, diskRes.score, diskRes.method, diskRes.reason
 	shouldForceYellow := applyPatchSafeguards(in.analyzed, in.op, in.target.diskState.Text, diskCands, diskMethod,
-		in.target.resolvedByBasename || in.target.inferredPathless)
+		in.target.resolvedByBasename || in.target.inferredPathless, diskRes.hasElsewhereReplace)
 	applyMatchResults(in.analyzed, matchOutcomeSpec{
 		op:                in.op,
 		candidates:        diskCands,
@@ -964,6 +979,13 @@ func analyzeDeleteFileOp(tracker *workspaceTracker, target resolvedTarget, analy
 }
 
 func analyzeWriteFileOp(tracker *workspaceTracker, target resolvedTarget, op ParsedOp, analyzed *AnalyzedOp) {
+	if target.diskState.IsBinary && (tracker == nil || !tracker.virtualModified[target.absPath]) {
+		analyzed.Tier = TierRed
+		analyzed.Blocked = true
+		analyzed.Reason = fmt.Sprintf("File '%s' appears to be binary; overwriting is blocked.", target.relPath)
+		return
+	}
+
 	fileExists := target.diskState.Exists
 	fileText := target.diskState.Text
 	var depAuthors []string
@@ -1347,6 +1369,31 @@ func spansOverlap(a, b MatchCandidate) bool {
 	return a.StartByte < b.EndByte && b.StartByte < a.EndByte
 }
 
+func opActiveCandidates(op AnalyzedOp) []MatchCandidate {
+	if len(op.Candidates) == 0 {
+		return nil
+	}
+	if op.Kind == OpReplaceAll {
+		return op.Candidates
+	}
+	idx := op.SelectedIdx
+	if idx < 0 || idx >= len(op.Candidates) {
+		idx = 0
+	}
+	return op.Candidates[idx : idx+1]
+}
+
+func opsOverlap(a, b AnalyzedOp) bool {
+	for _, ca := range opActiveCandidates(a) {
+		for _, cb := range opActiveCandidates(b) {
+			if spansOverlap(ca, cb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func detectBatchOverlaps(ops []AnalyzedOp) {
 	byFile := make(map[string][]int)
 	for i := range ops {
@@ -1364,11 +1411,9 @@ func detectBatchOverlaps(ops []AnalyzedOp) {
 		}
 		for a := 0; a < len(indices); a++ {
 			ia := indices[a]
-			ca := ops[ia].Candidates[0]
 			for b := a + 1; b < len(indices); b++ {
 				ib := indices[b]
-				cb := ops[ib].Candidates[0]
-				if spansOverlap(ca, cb) {
+				if opsOverlap(ops[ia], ops[ib]) {
 					msg := "Overlaps with another edit in this file; apply one at a time."
 					ops[ia].Warnings = appendUniqueWarning(ops[ia].Warnings, msg)
 					ops[ib].Warnings = appendUniqueWarning(ops[ib].Warnings, msg)
@@ -1579,7 +1624,7 @@ func captureBeforeSnapshots(root string, affected map[string]bool) ([]*undoFileS
 	for absPath := range affected {
 		relPath, err := filepath.Rel(resolvedRoot, absPath)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("computing relative snapshot path for %s: %w", absPath, err)
 		}
 		relPosix := filepath.ToSlash(relPath)
 		snap := &undoFileSnapshot{

@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ var webFS embed.FS
 
 type serverState struct {
 	sync.Mutex
+	ioMu              sync.Mutex
 	Root              string
 	Port              int
 	Token             string
@@ -215,7 +217,7 @@ func (s *serverState) checkToken(r *http.Request) bool {
 	if t == "" {
 		t = r.Header.Get("X-Reta-Token")
 	}
-	return t == s.Token
+	return subtle.ConstantTimeCompare([]byte(t), []byte(s.Token)) == 1
 }
 
 func writeRequestError(w http.ResponseWriter, r *http.Request, status int, msg string) {
@@ -240,6 +242,7 @@ func (s *serverState) authorizeRequest(w http.ResponseWriter, r *http.Request, a
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if status != http.StatusOK {
 		w.WriteHeader(status)
 	}
@@ -255,6 +258,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func writeNoStoreContent(w http.ResponseWriter, contentType string, body []byte) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(body)
 }
 
@@ -363,21 +367,28 @@ func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 	if onActivity != nil {
 		onActivity()
 	}
-	s.Lock()
-	defer s.Unlock()
 
 	scope := resolveRequestScope(r.URL.Query().Get("scope"))
+	var payload struct {
+		Markdown string `json:"markdown"`
+		Scope    string `json:"scope"`
+	}
+	hasPostBody := false
 	if r.Method == http.MethodPost {
-		var payload struct {
-			Markdown string `json:"markdown"`
-			Scope    string `json:"scope"`
-		}
 		if !decodeJSONBody(w, r, &payload, false) {
 			return
 		}
 		if payload.Scope != "" {
 			scope = resolveRequestScope(payload.Scope)
 		}
+		hasPostBody = true
+	}
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
+	s.Lock()
+	if hasPostBody {
 		if scope == ScopeWeb {
 			s.webContextLocked()
 			s.WebMarkdown = payload.Markdown
@@ -386,19 +397,24 @@ func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 			s.invalidateHUDCacheLocked()
 		}
 	}
-
 	root, markdown, _ := s.contextForScopeLocked(scope)
+	deps := s.Deps
+	s.Unlock()
+
 	rawOps := ParseMarkdown(markdown)
-	analysis, err := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
+	analysis, err := AnalyzeWorkspaceWithDeps(root, rawOps, scope, deps)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	s.Lock()
 	if scope == ScopeWeb {
 		s.WebRawOps = rawOps
 	} else {
 		s.RawOps = rawOps
 	}
+	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"markdown": markdown,
@@ -410,9 +426,6 @@ func (s *serverState) handleAPIApply(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, http.MethodPost) {
 		return
 	}
-	s.Lock()
-	defer s.Unlock()
-
 	var payload struct {
 		Selected map[string]int `json:"selected"`
 		Scope    string         `json:"scope"`
@@ -421,23 +434,33 @@ func (s *serverState) handleAPIApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := resolveRequestScope(payload.Scope)
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
+	s.Lock()
 	root, _, rawOps := s.contextForScopeLocked(scope)
+	rawOpsCopy := append([]ParsedOp(nil), rawOps...)
+	deps := s.Deps
+	s.Unlock()
 
 	appliedIDs, err := ApplySelectedWithScope(ApplyRequest{
 		Root:        root,
-		RawOps:      rawOps,
+		RawOps:      rawOpsCopy,
 		SelectedIDs: payload.Selected,
 		Scope:       scope,
-		Deps:        s.Deps,
+		Deps:        deps,
 	})
 	if err != nil && len(appliedIDs) == 0 {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
+	s.Lock()
 	s.invalidateHUDCacheLocked()
+	s.Unlock()
 
-	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
+	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOpsCopy, scope, deps)
 	if analyzeErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, analyzeErr.Error())
 		return
@@ -458,9 +481,6 @@ func (s *serverState) handleHistoryStep(w http.ResponseWriter, r *http.Request, 
 	if !s.authorizeRequest(w, r, http.MethodPost) {
 		return
 	}
-	s.Lock()
-	defer s.Unlock()
-
 	var payload struct {
 		Scope string `json:"scope"`
 	}
@@ -468,24 +488,34 @@ func (s *serverState) handleHistoryStep(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	scope := resolveRequestScope(payload.Scope)
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
+	s.Lock()
 	root, _, rawOps := s.contextForScopeLocked(scope)
+	rawOpsCopy := append([]ParsedOp(nil), rawOps...)
+	deps := s.Deps
+	s.Unlock()
 
 	var count int
 	var stepIDs []string
 	var err error
 	if isUndo {
-		count, stepIDs, err = UndoScopeWithDeps(scope, root, s.Deps)
+		count, stepIDs, err = UndoScopeWithDeps(scope, root, deps)
 	} else {
-		count, stepIDs, err = RedoScopeWithDeps(scope, root, s.Deps)
+		count, stepIDs, err = RedoScopeWithDeps(scope, root, deps)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
+	s.Lock()
 	s.invalidateHUDCacheLocked()
+	s.Unlock()
 
-	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOps, scope, s.Deps)
+	analysis, analyzeErr := AnalyzeWorkspaceWithDeps(root, rawOpsCopy, scope, deps)
 	if analyzeErr != nil {
 		writeJSONError(w, http.StatusInternalServerError, analyzeErr.Error())
 		return
