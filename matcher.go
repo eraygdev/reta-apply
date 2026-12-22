@@ -1865,59 +1865,6 @@ func filterNonEmptyLines(lines []string) []string {
 	return out
 }
 
-func lineSequenceSimilarity(first, second []string) int {
-	if len(first) == 0 || len(second) == 0 {
-		return 0
-	}
-	a := filterNonEmptyLines(first)
-	b := filterNonEmptyLines(second)
-	lcsLines := computeStringSliceLCSLength(a, b)
-	lineRatio := float64(2*lcsLines) / float64(len(a)+len(b))
-	charScore := charBigramSimilarity(strings.Join(a, "\n"), strings.Join(b, "\n"))
-
-	combined := int(((lineRatio*lineSimWeight + charScore*charSimWeight) * scorePercentScale) + roundHalfOffset)
-	return minInt(combined, maxFuzzyScore)
-}
-
-func computeStringSliceLCSLength(first, second []string) int {
-	prev := make([]int, len(second)+1)
-	cur := make([]int, len(second)+1)
-	for i := 1; i <= len(first); i++ {
-		cur[0] = 0
-		for j := 1; j <= len(second); j++ {
-			if first[i-1] == second[j-1] {
-				cur[j] = prev[j-1] + 1
-			} else {
-				cur[j] = maxInt(prev[j], cur[j-1])
-			}
-		}
-		prev, cur = cur, prev
-	}
-	return prev[len(second)]
-}
-
-func charBigramSimilarity(first, second string) float64 {
-	if first == second {
-		return 1.0
-	}
-	if len(first) < minBigramLen || len(second) < minBigramLen {
-		return 0
-	}
-	grams := make(map[string]int, len(first))
-	for i := 0; i < len(first)-1; i++ {
-		grams[first[i:i+2]]++
-	}
-	matches := 0
-	for i := 0; i < len(second)-1; i++ {
-		bg := second[i : i+2]
-		if grams[bg] > 0 {
-			matches++
-			grams[bg]--
-		}
-	}
-	return float64(2*matches) / float64((len(first)-1)+(len(second)-1))
-}
-
 type fuzzyWindow struct {
 	score          int
 	start          int

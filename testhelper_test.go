@@ -82,19 +82,3 @@ func silenceStdio(t *testing.T) {
 		_ = devNull.Close()
 	})
 }
-
-func defaultTestDeps() Deps {
-	return Deps{
-		ReadClipboard: func() (string, error) {
-			return "", nil
-		},
-		Config: func() RuntimeConfig {
-			return RuntimeConfig{
-				Editor:     DefaultEditor,
-				HUDEnabled: false,
-				HUDBrowser: HUDBrowserAuto,
-				HUDMonitor: 0,
-			}
-		},
-	}
-}

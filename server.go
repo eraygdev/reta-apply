@@ -171,12 +171,6 @@ func (s *serverState) markHUDActivityLocked() {
 	stopTimer(&s.hudCloseTimer)
 }
 
-func (s *serverState) cancelPendingClose() {
-	s.Lock()
-	defer s.Unlock()
-	stopTimer(&s.closeTimer)
-}
-
 func (s *serverState) scheduleClose(delay time.Duration) {
 	s.Lock()
 	defer s.Unlock()

@@ -223,14 +223,6 @@ func (d Deps) notifyWarn(msg string) {
 	fmt.Fprintf(d.stderr(), "  WARN  %s\n", msg)
 }
 
-func (d Deps) notifyErr(msg string) {
-	if d.NotifyErr != nil {
-		d.NotifyErr(msg)
-		return
-	}
-	fmt.Fprintf(d.stderr(), "  ERR   %s\n", msg)
-}
-
 func (d Deps) notifyDim(msg string) {
 	if d.NotifyDim != nil {
 		d.NotifyDim(msg)
