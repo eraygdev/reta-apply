@@ -44,6 +44,10 @@ const (
 	diffContextLines       = 2
 	maxIndentSampleLines   = 200
 	maxLCSMatrixCells      = 250000
+	minBigramTableSize     = 64
+	maxBigramTableSize     = 131072
+	knuthHashMul32         = 2654435761
+	bigramShiftBits        = 16
 )
 
 type matchedCandidatesInput struct {
@@ -2134,11 +2138,11 @@ func normalizeSpansForFuzzy(spans []lineSpan) []string {
 	return out
 }
 
-func canMeetFuzzyMinBound(winNonEmpty, findNonEmpty, winChars, findChars int) bool {
-	if winNonEmpty == 0 || findNonEmpty == 0 || winChars == 0 || findChars == 0 {
+func canMeetFuzzyScoreBound(maxLCS, winNonEmpty, findNonEmpty, winChars, findChars int) bool {
+	if maxLCS == 0 || winNonEmpty == 0 || findNonEmpty == 0 || winChars == 0 || findChars == 0 {
 		return false
 	}
-	maxLineRatio := float64(2*minInt(winNonEmpty, findNonEmpty)) / float64(winNonEmpty+findNonEmpty)
+	maxLineRatio := float64(2*minInt(maxLCS, minInt(winNonEmpty, findNonEmpty))) / float64(winNonEmpty+findNonEmpty)
 	maxCharRatio := float64(2*minInt(winChars, findChars)) / float64(winChars+findChars)
 	bound := int(((maxLineRatio*lineSimWeight + maxCharRatio*charSimWeight) * scorePercentScale) + roundHalfOffset)
 	return bound >= minFuzzyScore
@@ -2146,7 +2150,9 @@ func canMeetFuzzyMinBound(winNonEmpty, findNonEmpty, winChars, findChars int) bo
 
 type bigramMatcher struct {
 	findStr    string
-	bigramIDs  map[string]int
+	tableKeys  []uint16
+	tableIDs   []int32 // 1-based index into findCounts; 0 = empty
+	tableMask  uint32
 	findCounts []int
 	remCounts  []int
 }
@@ -2156,20 +2162,49 @@ func newBigramMatcher(findStr string) *bigramMatcher {
 	if len(findStr) < minBigramLen {
 		return m
 	}
-	m.bigramIDs = make(map[string]int, len(findStr))
+	target := minInt(maxBigramTableSize, maxInt(minBigramTableSize, len(findStr)*2))
+	size := minBigramTableSize
+	for size < target {
+		size <<= 1
+	}
+	m.tableKeys = make([]uint16, size)
+	m.tableIDs = make([]int32, size)
+	m.tableMask = uint32(size - 1)
+
 	for i := 0; i < len(findStr)-1; i++ {
-		bg := findStr[i : i+2]
-		id, ok := m.bigramIDs[bg]
-		if !ok {
-			id = len(m.findCounts)
-			m.bigramIDs[bg] = id
-			m.findCounts = append(m.findCounts, 1)
-		} else {
-			m.findCounts[id]++
+		bg := uint16(findStr[i])<<8 | uint16(findStr[i+1])
+		slot := ((uint32(bg) * knuthHashMul32) >> bigramShiftBits) & m.tableMask
+		for {
+			id := m.tableIDs[slot]
+			if id == 0 {
+				m.tableKeys[slot] = bg
+				m.tableIDs[slot] = int32(len(m.findCounts) + 1)
+				m.findCounts = append(m.findCounts, 1)
+				break
+			}
+			if m.tableKeys[slot] == bg {
+				m.findCounts[id-1]++
+				break
+			}
+			slot = (slot + 1) & m.tableMask
 		}
 	}
 	m.remCounts = make([]int, len(m.findCounts))
 	return m
+}
+
+func (m *bigramMatcher) lookup(bg uint16) int32 {
+	slot := ((uint32(bg) * knuthHashMul32) >> bigramShiftBits) & m.tableMask
+	for {
+		id := m.tableIDs[slot]
+		if id == 0 {
+			return 0
+		}
+		if m.tableKeys[slot] == bg {
+			return id
+		}
+		slot = (slot + 1) & m.tableMask
+	}
 }
 
 func (m *bigramMatcher) similarity(winStr string) float64 {
@@ -2182,12 +2217,44 @@ func (m *bigramMatcher) similarity(winStr string) float64 {
 	copy(m.remCounts, m.findCounts)
 	matches := 0
 	for i := 0; i < len(winStr)-1; i++ {
-		if id, ok := m.bigramIDs[winStr[i:i+2]]; ok && m.remCounts[id] > 0 {
+		bg := uint16(winStr[i])<<8 | uint16(winStr[i+1])
+		if id := m.lookup(bg); id > 0 && m.remCounts[id-1] > 0 {
 			matches++
-			m.remCounts[id]--
+			m.remCounts[id-1]--
 		}
 	}
 	return float64(2*matches) / float64((len(winStr)-1)+(len(m.findStr)-1))
+}
+
+func buildFuzzyLineIndex(normFile, nonEmptyFind []string) (fileLineIDs, targetCounts []int) {
+	findLineIDs := make(map[string]int, len(nonEmptyFind))
+	targetCounts = make([]int, 0, len(nonEmptyFind))
+	for _, ln := range nonEmptyFind {
+		if ln == "" {
+			continue
+		}
+		id, ok := findLineIDs[ln]
+		if !ok {
+			id = len(targetCounts)
+			findLineIDs[ln] = id
+			targetCounts = append(targetCounts, 1)
+		} else {
+			targetCounts[id]++
+		}
+	}
+	fileLineIDs = make([]int, len(normFile))
+	for i, ln := range normFile {
+		if ln == "" {
+			fileLineIDs[i] = -1
+			continue
+		}
+		if id, ok := findLineIDs[ln]; ok {
+			fileLineIDs[i] = id
+		} else {
+			fileLineIDs[i] = -1
+		}
+	}
+	return fileLineIDs, targetCounts
 }
 
 func computeStringSliceLCSLengthWithBuf(first, second []string, prev, cur []int) int {
@@ -2213,6 +2280,11 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	hasTrailingBlank := len(q.normFind) > 0 && q.normFind[len(q.normFind)-1] == ""
 
 	nonEmptyFind := filterNonEmptyLines(q.normFind)
+	fileLineIDs, targetCounts := buildFuzzyLineIndex(q.normFile, nonEmptyFind)
+	if len(targetCounts) == 0 {
+		return nil
+	}
+
 	findCount := len(nonEmptyFind)
 	findChars := maxInt(0, findCount-1)
 	for _, ln := range nonEmptyFind {
@@ -2232,6 +2304,7 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 
 	findStr := strings.Join(nonEmptyFind, "\n")
 	bgMatcher := newBigramMatcher(findStr)
+	winCounts := make([]int, len(targetCounts))
 	lcsPrev := make([]int, findCount+1)
 	lcsCur := make([]int, findCount+1)
 	winBuf := make([]string, 0, q.maxWin)
@@ -2241,7 +2314,35 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	var scored []fuzzyWindow
 	bestScore := 0
 	for winLen := q.minWin; winLen <= q.maxWin; winLen++ {
+		clear(winCounts)
+		matchedBagLines := 0
+		for k := 0; k < winLen && k < len(fileLineIDs); k++ {
+			if id := fileLineIDs[k]; id >= 0 {
+				if winCounts[id] < targetCounts[id] {
+					matchedBagLines++
+				}
+				winCounts[id]++
+			}
+		}
+
 		for i := 0; i <= len(q.normFile)-winLen; i++ {
+			if i > 0 {
+				if outID := fileLineIDs[i-1]; outID >= 0 {
+					winCounts[outID]--
+					if winCounts[outID] < targetCounts[outID] {
+						matchedBagLines--
+					}
+				}
+				if inID := fileLineIDs[i+winLen-1]; inID >= 0 {
+					if winCounts[inID] < targetCounts[inID] {
+						matchedBagLines++
+					}
+					winCounts[inID]++
+				}
+			}
+			if matchedBagLines == 0 {
+				continue
+			}
 			if !hasLeadingBlank && q.normFile[i] == "" {
 				continue
 			}
@@ -2250,7 +2351,7 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 			}
 			winNonEmpty := prefixNonEmpty[i+winLen] - prefixNonEmpty[i]
 			winChars := (prefixChars[i+winLen] - prefixChars[i]) + maxInt(0, winNonEmpty-1)
-			if !canMeetFuzzyMinBound(winNonEmpty, findCount, winChars, findChars) {
+			if !canMeetFuzzyScoreBound(matchedBagLines, winNonEmpty, findCount, winChars, findChars) {
 				continue
 			}
 
@@ -2268,6 +2369,10 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 			}
 			lcsLines := computeStringSliceLCSLengthWithBuf(winBuf, nonEmptyFind, lcsPrev, lcsCur)
 			lineRatio := float64(2*lcsLines) / float64(len(winBuf)+findCount)
+			maxCharRatio := float64(2*minInt(winChars, findChars)) / float64(winChars+findChars)
+			if int(((lineRatio*lineSimWeight+maxCharRatio*charSimWeight)*scorePercentScale)+roundHalfOffset) < minFuzzyScore {
+				continue
+			}
 			charScore := bgMatcher.similarity(winStrBuf.String())
 			combined := int(((lineRatio*lineSimWeight + charScore*charSimWeight) * scorePercentScale) + roundHalfOffset)
 			score := minInt(combined, maxFuzzyScore)

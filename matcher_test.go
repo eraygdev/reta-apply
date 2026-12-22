@@ -273,3 +273,37 @@ func TestLocateMatchesWhenBothFindAndReplaceExistElsewhere(t *testing.T) {
 		t.Fatalf("expected fuzzy find instead of already_applied when replace exists elsewhere, got %+v", fuzzyMeta)
 	}
 }
+
+func TestLargeAlreadyAppliedBatchAndBigramMatcherEdgeCases(t *testing.T) {
+	bm := newBigramMatcher("ab\x00cd\x00ab")
+	if got := bm.similarity("ab\x00cd\x00ab"); got != 1.0 {
+		t.Fatalf("exact bigram similarity = %v, want 1.0", got)
+	}
+	if got := bm.similarity("x"); got != 0 {
+		t.Fatalf("short bigram similarity = %v, want 0", got)
+	}
+
+	const blockCount = 100
+	var srcB strings.Builder
+	srcB.WriteString("package big\n\n")
+	ops := make([]ParsedOp, 0, blockCount)
+	for i := 0; i < blockCount; i++ {
+		fmt.Fprintf(&srcB, "func fn%d() int {\n\tval := compute(%d)\n\treturn val + 2\n}\n\n", i, i)
+		ops = append(ops, ParsedOp{
+			Index:    i + 1,
+			FilePath: "big.go",
+			Language: "go",
+			Kind:     OpReplace,
+			Find:     fmt.Sprintf("func fn%d() int {\n\tval := compute(%d)\n\treturn val + 1\n}", i, i),
+			Replace:  fmt.Sprintf("func fn%d() int {\n\tval := compute(%d)\n\treturn val + 2\n}", i, i),
+		})
+	}
+
+	res, err := AnalyzeWorkspaceForScope(setupApplyWorkspace(t, map[string]string{"big.go": srcB.String()}), ops, ScopeWeb)
+	if err != nil {
+		t.Fatalf("AnalyzeWorkspaceForScope: %v", err)
+	}
+	if res.Summary.Blue != blockCount {
+		t.Fatalf("summary = %+v, want %d blue already_applied", res.Summary, blockCount)
+	}
+}

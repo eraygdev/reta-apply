@@ -20,8 +20,8 @@ import (
 
 const (
 	loopbackBindAddr    = loopbackHost + ":0"
-	serverReadTimeout   = 15 * time.Second
-	serverWriteTimeout  = 15 * time.Second
+	serverReadTimeout   = 60 * time.Second
+	serverWriteTimeout  = 5 * time.Minute
 	readHeaderTimeout   = 5 * time.Second
 	maxRequestBodyBytes = 16 * 1024 * 1024
 	shutdownGraceDelay  = 200 * time.Millisecond
