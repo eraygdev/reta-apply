@@ -2343,13 +2343,16 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 	}
 
 	minKeep := maxInt(minFuzzyScore, bestScore-fuzzyCandidateSpread)
-	sortWindowsDesc(scored, len(q.normFind))
+	filtered := scored[:0]
+	for _, cand := range scored {
+		if cand.score >= minKeep {
+			filtered = append(filtered, cand)
+		}
+	}
+	sortWindowsDesc(filtered, len(q.normFind))
 
 	var picked []fuzzyWindow
-	for _, cand := range scored {
-		if cand.score < minKeep {
-			break
-		}
+	for _, cand := range filtered {
 		if overlapsPickedWindow(cand, picked) {
 			continue
 		}
@@ -2362,15 +2365,9 @@ func collectFuzzyWindows(q fuzzyWindowQuery) []fuzzyWindow {
 }
 
 func sortWindowsDesc(windows []fuzzyWindow, targetLen int) {
-	for i := 1; i < len(windows); i++ {
-		cur := windows[i]
-		j := i - 1
-		for j >= 0 && windowBetter(cur, windows[j], targetLen) {
-			windows[j+1] = windows[j]
-			j--
-		}
-		windows[j+1] = cur
-	}
+	sort.Slice(windows, func(i, j int) bool {
+		return windowBetter(windows[i], windows[j], targetLen)
+	})
 }
 
 func absInt(v int) int {

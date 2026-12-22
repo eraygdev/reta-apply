@@ -79,11 +79,12 @@ type fencedBlock struct {
 }
 
 type rawSegment struct {
-	Kind    string
-	Text    string
-	Fence   fencedBlock
-	SRPairs []srPair
-	Raw     string
+	Kind       string
+	Text       string
+	Fence      fencedBlock
+	SRPairs    []srPair
+	Raw        string
+	ParseError string
 }
 
 var fenceLangAliases = map[string]string{
@@ -377,6 +378,7 @@ func (p *markdownParser) processSearchReplace(seg rawSegment) {
 			RawMarkdown:    withFileHeaderRaw(fileRaw, seg.Raw),
 			ScopeHint:      p.pendingScope,
 			HasElision:     HasElision(pair.Find) || HasElision(pair.Replace),
+			ParseError:     seg.ParseError,
 		})
 	}
 	p.pendingLabel = ""
@@ -1445,6 +1447,7 @@ func collectFenceSegment(lines []string, startIdx int, hdr fenceStart) (rawSegme
 func collectSearchReplaceSegment(lines []string, startIdx int) (rawSegment, int) {
 	var findLines, replaceLines []string
 	isInReplace := false
+	isClosed := false
 	idx := startIdx + 1
 	for idx < len(lines) {
 		curTrimmed := strings.TrimSpace(lines[idx])
@@ -1454,6 +1457,7 @@ func collectSearchReplaceSegment(lines []string, startIdx int) (rawSegment, int)
 			continue
 		}
 		if isInReplace && replaceEndRE.MatchString(curTrimmed) {
+			isClosed = true
 			idx++
 			break
 		}
@@ -1465,11 +1469,18 @@ func collectSearchReplaceSegment(lines []string, startIdx int) (rawSegment, int)
 		idx++
 	}
 	rawBlock := strings.Join(lines[startIdx:idx], "\n")
+	parseErr := ""
+	if !isInReplace {
+		parseErr = "SEARCH/REPLACE block is missing divider (=======)."
+	} else if !isClosed {
+		parseErr = "SEARCH/REPLACE block is unclosed (missing >>>>>>> REPLACE)."
+	}
 	return rawSegment{
-		Kind:    segKindSearchReplace,
-		SRPairs: []srPair{{Find: strings.Join(findLines, "\n"), Replace: strings.Join(replaceLines, "\n")}},
-		Raw:     rawBlock,
-		Fence:   fencedBlock{Raw: rawBlock},
+		Kind:       segKindSearchReplace,
+		SRPairs:    []srPair{{Find: strings.Join(findLines, "\n"), Replace: strings.Join(replaceLines, "\n")}},
+		Raw:        rawBlock,
+		Fence:      fencedBlock{Raw: rawBlock},
+		ParseError: parseErr,
 	}, idx
 }
 

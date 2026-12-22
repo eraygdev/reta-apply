@@ -31,6 +31,7 @@ var autoDismissDeadline = 0;
 var isAutoDismissCanceled = false;
 var isDismissed = false;
 var isSuperseded = false;
+var isHUDInitialized = false;
 
 function hudFetch(url, opts) {
   return window.RetaApplyCommon.fetchJSON(token, url, opts);
@@ -247,17 +248,19 @@ function supersededCloseHUD() {
   renderClosedOverlay("HUD moved to newer window", "You can close this tab.");
 }
 
-function loadHUDState(isInitial) {
+function loadHUDState() {
   if (hudBusy || isDismissed || isSuperseded) return;
   var reqEpoch = hudStateEpoch;
   var url = "/api/hud/state";
-  if (!isInitial && hudGeneration > 0) {
+  if (isHUDInitialized && hudGeneration > 0) {
     url += "?gen=" + encodeURIComponent(String(hudGeneration));
   }
   hudFetch(url)
     .then(function (data) {
       if (isDismissed || isSuperseded || hudBusy || reqEpoch !== hudStateEpoch) return;
-      if (isInitial) {
+      var shouldInit = !isHUDInitialized;
+      if (shouldInit) {
+        isHUDInitialized = true;
         hudGeneration = data.generation || 0;
         hudTimerGen = data.timer_gen || 0;
         connectHUDEventStream(hudGeneration);
@@ -293,7 +296,7 @@ function loadHUDState(isInitial) {
         hideHUDToast();
         closeHUDForceModal();
       }
-      if (isInitial) {
+      if (shouldInit) {
         if (data.dimensions) {
           HUD_DIMENSIONS = data.dimensions;
         }
@@ -569,8 +572,8 @@ window.addEventListener("pagehide", function () {
 
 window.addEventListener("DOMContentLoaded", function () {
   resetAutoDismissTimer();
-  loadHUDState(true);
+  loadHUDState();
   hudPollTimer = setInterval(function () {
-    loadHUDState(false);
+    loadHUDState();
   }, HUD_POLL_MS);
 });

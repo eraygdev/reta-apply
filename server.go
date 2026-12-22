@@ -1053,6 +1053,9 @@ func (s *serverState) handleAPIHUDState(w http.ResponseWriter, r *http.Request) 
 	if !s.authorizeRequest(w, r, "") {
 		return
 	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
 	s.Lock()
 	if s.HasActiveHUD {
 		s.markHUDActivityLocked()
@@ -1111,6 +1114,9 @@ func (s *serverState) handleAPIHUDProject(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
 
 	s.Lock()
 	s.Root = resolved

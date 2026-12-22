@@ -235,7 +235,9 @@ func (wc *watchCoordinator) stopServerIfIdle() {
 	if stopCh != nil {
 		close(stopCh)
 	}
-	_, _ = writeWatchState(0, token, deps)
+	if st, _, ok := readWatchState(deps); ok && st.PID == os.Getpid() {
+		_, _ = writeWatchState(0, token, deps)
+	}
 	_ = srv.Close()
 	wc.logf("HUD closed; HTTP port released.")
 }
@@ -1022,7 +1024,9 @@ func RunWatchWithDeps(deps Deps) error {
 	if pidPath, pidErr := deps.watchPIDFile(); pidErr == nil {
 		if writeErr := writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n")); writeErr == nil {
 			defer func() {
-				_ = os.Remove(pidPath)
+				if readWatchPIDFile(deps) == os.Getpid() {
+					_ = os.Remove(pidPath)
+				}
 			}()
 		}
 	}
@@ -1037,7 +1041,9 @@ func RunWatchWithDeps(deps Deps) error {
 		return err
 	}
 	defer func() {
-		_ = os.Remove(statePath)
+		if st, _, ok := readWatchState(deps); ok && st.PID == os.Getpid() {
+			_ = os.Remove(statePath)
+		}
 	}()
 
 	_ = ClearScopeHistoryWithDeps(ScopeHUD, deps)
