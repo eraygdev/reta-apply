@@ -3,9 +3,9 @@
 ## Core Engine & Patch Lifecycle
 - [x] Standalone Go module (`reta-apply`) and library contract (`Run(args []string) error`)
 - [x] AI Unified Diff parser with whitespace resilience, fuzzy line matching, and partial hunk application
-- [x] Web Diff UI: embedded local web server providing visual side-by-side & inline diff review
-- [x] Interactive hunk staging: selectively apply or reject individual code blocks
-- [x] Background clipboard HUD watcher: monitors OS clipboard for AI-generated diffs and triggers interactive review
+- [x] Web Diff UI: embedded local HTTP server with SSE stream liveness, startup connect watchdog, and visual diff review (`server.go`, `web/app.js`)
+- [x] Interactive hunk staging: selectively apply or reject individual code blocks (`web/app.js`, `web/common.js`)
+- [x] Background clipboard HUD watcher: monitors OS clipboard with on-demand port release, lock-identity validation, and multi-orphan cleanup (`watch.go`, `web/hud.js`)
 - [x] Patch history journaling with atomic file updates and rollback engine (`--undo`, `--redo`)
 - [x] Unit, simulation, and integration test suites with CI workflows
 

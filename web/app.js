@@ -11,6 +11,9 @@ var DRAG_THRESHOLD_PX = 4;
 var MAX_INPUT_HISTORY = 50;
 
 var token = window.RetaApplyCommon.getSessionToken();
+var clientId =
+  Math.random().toString(36).slice(2) + Date.now().toString(36);
+var eventSource = null;
 var analysisData = null;
 var selectedCand = {};
 var checkedMap = {};
@@ -1375,15 +1378,42 @@ function redo() {
   runHistoryAction("redo", "redoBtn", "Redoing...", "Redo failed");
 }
 
+function closeEventStream() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function connectEventStream() {
+  if (!token || typeof EventSource === "undefined" || isExplicitClose) {
+    return;
+  }
+  closeEventStream();
+  var url =
+    "/api/events?scope=web&client_id=" +
+    encodeURIComponent(clientId) +
+    "&token=" +
+    encodeURIComponent(token);
+  eventSource = new EventSource(url);
+  eventSource.addEventListener("shutdown", function () {
+    closeEventStream();
+  });
+}
+
 function closeSession() {
   isExplicitClose = true;
-  fetchJSON("/api/close", { method: "POST" })
+  closeEventStream();
+  fetchJSON("/api/close?client_id=" + encodeURIComponent(clientId), {
+    method: "POST",
+  })
     .then(function () {
       document.body.innerHTML =
         '<div style="padding:48px;text-align:center;color:#c9d1d9;font-family:sans-serif;"><h2>Session closed</h2><p style="color:#8b949e;margin-top:8px;">You can close this browser tab.</p></div>';
     })
     .catch(function (err) {
       isExplicitClose = false;
+      connectEventStream();
       showToast("Close failed: " + err.message, "err");
     });
 }
@@ -1538,15 +1568,20 @@ document.addEventListener("mouseup", function () {
 window.addEventListener("blur", stopDragScroll);
 
 window.addEventListener("pagehide", function () {
+  closeEventStream();
   if (isExplicitClose || !token || !navigator.sendBeacon) {
     return;
   }
   navigator.sendBeacon(
-    "/api/close?beacon=1&token=" + encodeURIComponent(token),
+    "/api/close?beacon=1&client_id=" +
+      encodeURIComponent(clientId) +
+      "&token=" +
+      encodeURIComponent(token),
   );
 });
 
 window.addEventListener("DOMContentLoaded", function () {
+  connectEventStream();
   var input = document.getElementById("markdownInput");
   if (input) {
     input.addEventListener("dragover", function (e) {

@@ -2,6 +2,7 @@ package apply
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -222,6 +223,178 @@ func TestServerHUDStateProjectSizeOpenFullAndShutdown(t *testing.T) {
 	if rec := doServerReq(newServerMux(nonWatch), http.MethodPost, "/api/hud/shutdown", "t", ""); rec.Code != http.StatusBadRequest {
 		t.Fatalf("non-watch /api/hud/shutdown = %d, want 400", rec.Code)
 	}
+}
+
+func TestServerStreamDisconnectAndConnectWatchdogs(t *testing.T) {
+	setupTestEnv(t)
+
+	t.Run("standalone web stream disconnect closes server", func(t *testing.T) {
+		state := &serverState{
+			Root:             t.TempDir(),
+			Token:            "sse-tok",
+			ShutdownSig:      make(chan struct{}),
+			StreamGrace:      30 * time.Millisecond,
+			activeWebClients: make(map[string]time.Time),
+		}
+		mux := newServerMux(state)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodGet, "/api/events?scope=web&client_id=tab1&token=sse-tok", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(rec, req)
+			close(done)
+		}()
+
+		if !waitUntilCondition(time.Second, func() bool {
+			state.Lock()
+			defer state.Unlock()
+			return state.activeWebStreams == 1
+		}) {
+			t.Fatal("expected activeWebStreams == 1")
+		}
+
+		cancel()
+		<-done
+
+		select {
+		case <-state.ShutdownSig:
+		case <-time.After(time.Second):
+			t.Fatal("expected ShutdownSig to close after stream disconnect grace")
+		}
+	})
+
+	t.Run("multi-tab beacon keeps session alive while second tab open", func(t *testing.T) {
+		state := &serverState{
+			Root:             t.TempDir(),
+			Token:            "multi-tok",
+			ShutdownSig:      make(chan struct{}),
+			activeWebClients: map[string]time.Time{"tab1": time.Now(), "tab2": time.Now()},
+		}
+		mux := newServerMux(state)
+
+		rec := doServerReq(mux, http.MethodPost, "/api/close?beacon=1&client_id=tab1", "multi-tok", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/api/close beacon = %d", rec.Code)
+		}
+		select {
+		case <-state.ShutdownSig:
+			t.Fatal("ShutdownSig should remain open while tab2 is active")
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	t.Run("standalone initial connect watchdog closes unvisited server", func(t *testing.T) {
+		state := &serverState{
+			Root:           t.TempDir(),
+			Token:          "init-tok",
+			ShutdownSig:    make(chan struct{}),
+			ConnectTimeout: 30 * time.Millisecond,
+		}
+		state.armWebInitialWatchdog()
+
+		select {
+		case <-state.ShutdownSig:
+		case <-time.After(time.Second):
+			t.Fatal("expected initial connect watchdog to close ShutdownSig")
+		}
+	})
+
+	t.Run("watch mode HUD and Full UI stream disconnect trigger idle close", func(t *testing.T) {
+		idleCh := make(chan time.Duration, 2)
+		state := &serverState{
+			Root:            t.TempDir(),
+			Token:           "watch-sse",
+			Markdown:        "```go\nfunc a() {}\n```",
+			IsWatchMode:     true,
+			HasActiveHUD:    true,
+			HasActiveFullUI: true,
+			HUDGeneration:   3,
+			StreamGrace:     30 * time.Millisecond,
+			ShutdownSig:     make(chan struct{}),
+			OnIdleClose:     func(d time.Duration) { idleCh <- d },
+		}
+		mux := newServerMux(state)
+
+		hudCtx, hudCancel := context.WithCancel(context.Background())
+		hudReq := httptest.NewRequest(http.MethodGet, "/api/events?scope=hud&gen=3&token=watch-sse", nil).WithContext(hudCtx)
+		hudDone := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(httptest.NewRecorder(), hudReq)
+			close(hudDone)
+		}()
+
+		webCtx, webCancel := context.WithCancel(context.Background())
+		webReq := httptest.NewRequest(http.MethodGet, "/api/events?scope=web&client_id=full1&token=watch-sse", nil).WithContext(webCtx)
+		webDone := make(chan struct{})
+		go func() {
+			mux.ServeHTTP(httptest.NewRecorder(), webReq)
+			close(webDone)
+		}()
+
+		if !waitUntilCondition(time.Second, func() bool {
+			state.Lock()
+			defer state.Unlock()
+			return state.activeHUDStreams == 1 && state.activeWebStreams == 1
+		}) {
+			t.Fatal("expected both HUD and Web streams active")
+		}
+
+		hudCancel()
+		<-hudDone
+		if !waitUntilCondition(time.Second, func() bool {
+			state.Lock()
+			defer state.Unlock()
+			return !state.HasActiveHUD && state.DismissedHash != ""
+		}) {
+			t.Fatal("expected disconnected HUD stream to clear HasActiveHUD and record DismissedHash")
+		}
+		select {
+		case <-idleCh:
+			t.Fatal("should not close idle server while Full UI stream is still active")
+		default:
+		}
+
+		webCancel()
+		<-webDone
+		select {
+		case d := <-idleCh:
+			if d != shutdownGraceDelay {
+				t.Fatalf("OnIdleClose delay = %v, want %v", d, shutdownGraceDelay)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected OnIdleClose after Full UI stream disconnected")
+		}
+	})
+
+	t.Run("watch mode HUD connect watchdog releases unvisited server", func(t *testing.T) {
+		idleCh := make(chan time.Duration, 1)
+		state := &serverState{
+			Root:           t.TempDir(),
+			Token:          "hud-wd",
+			Markdown:       "```go\nfunc x() {}\n```",
+			IsWatchMode:    true,
+			HasActiveHUD:   true,
+			HUDGeneration:  1,
+			ConnectTimeout: 30 * time.Millisecond,
+			ShutdownSig:    make(chan struct{}),
+			OnIdleClose:    func(d time.Duration) { idleCh <- d },
+		}
+		state.armHUDConnectWatchdog(1)
+
+		select {
+		case <-idleCh:
+			state.Lock()
+			stillActive := state.HasActiveHUD
+			state.Unlock()
+			if stillActive {
+				t.Fatal("expected HasActiveHUD == false after connect timeout")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected HUD connect watchdog to trigger OnIdleClose")
+		}
+	})
 }
 
 func jsonString(s string) string {

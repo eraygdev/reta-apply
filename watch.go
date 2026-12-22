@@ -40,12 +40,13 @@ const (
 
 	hudPrefsFileName       = "hud_prefs.json"
 	hudProfileDirName      = "hud-profile"
-	maxWatchLogBytes       = 512 * 1024
-	watchReadyTimeout      = 5 * time.Second
-	watchOrphanWaitTimeout = 1 * time.Second
-	watchReadyPollInterval = 50 * time.Millisecond
-	watchStopTimeout       = 1500 * time.Millisecond
-	maxWatchLogTailBytes   = 2048
+	maxWatchLogBytes           = 512 * 1024
+	watchReadyTimeout          = 5 * time.Second
+	watchOrphanWaitTimeout     = 1 * time.Second
+	watchReadyPollInterval     = 50 * time.Millisecond
+	watchStopTimeout           = 1500 * time.Millisecond
+	watchIdentityCheckInterval = 5 * time.Second
+	maxWatchLogTailBytes       = 2048
 	scoreGreenWeight       = 100
 	scoreYellowWeight      = 60
 	scoreRedPenalty        = 5
@@ -159,6 +160,11 @@ func (wc *watchCoordinator) ensureServerRunning() (int, error) {
 
 	wc.state.Lock()
 	wc.state.Port = port
+	wc.state.serverGen++
+	if wc.state.serverStopCh != nil {
+		close(wc.state.serverStopCh)
+	}
+	wc.state.serverStopCh = make(chan struct{})
 	token := wc.state.Token
 	deps := wc.state.Deps
 	wc.state.Unlock()
@@ -207,8 +213,12 @@ func (wc *watchCoordinator) stopServerIfIdle() {
 	isIdle := !wc.state.HasActiveHUD && !wc.state.HasActiveFullUI
 	token := wc.state.Token
 	deps := wc.state.Deps
+	var stopCh chan struct{}
 	if isIdle && wc.srv != nil {
 		wc.state.Port = 0
+		stopCh = wc.state.serverStopCh
+		wc.state.serverStopCh = nil
+		wc.state.stopTimersLocked()
 	}
 	wc.state.Unlock()
 
@@ -222,6 +232,9 @@ func (wc *watchCoordinator) stopServerIfIdle() {
 	wc.idleTimer = nil
 	wc.srvMu.Unlock()
 
+	if stopCh != nil {
+		close(stopCh)
+	}
 	_, _ = writeWatchState(0, token, deps)
 	_ = srv.Close()
 	wc.logf("HUD closed; HTTP port released.")
@@ -238,6 +251,16 @@ func (wc *watchCoordinator) stopServerNow() {
 	wc.port = 0
 	wc.srvMu.Unlock()
 
+	if wc.state != nil {
+		wc.state.Lock()
+		stopCh := wc.state.serverStopCh
+		wc.state.serverStopCh = nil
+		wc.state.stopTimersLocked()
+		wc.state.Unlock()
+		if stopCh != nil {
+			close(stopCh)
+		}
+	}
 	if srv != nil {
 		_ = srv.Close()
 	}
@@ -680,6 +703,7 @@ func (wc *watchCoordinator) prepareHUDLaunch(text, hash, bestRoot string, rawOps
 		wc.state.HUDTimerGen++
 		wc.state.CachedHUDRev++
 		wc.state.CachedHUDAnalysis = nil
+		wc.state.lastHUDActivityAt = now
 		wc.state.Unlock()
 		wc.logf("resetting HUD countdown for %s (%d op(s))", bestRoot, len(rawOps))
 		return "", "", false
@@ -696,6 +720,7 @@ func (wc *watchCoordinator) prepareHUDLaunch(text, hash, bestRoot string, rawOps
 	wc.state.CachedHUDRev++
 	wc.state.CachedHUDAnalysis = nil
 	wc.state.LastHUDLaunch = now
+	wc.state.lastHUDActivityAt = time.Time{}
 	sizePreset = wc.state.HUDSizePreset
 	token = wc.state.Token
 	wc.state.Unlock()
@@ -718,6 +743,11 @@ func (wc *watchCoordinator) activateHUDWindow(bestRoot, sizePreset, token string
 	hudURL := buildLocalURL(port, "/hud", token)
 	wc.logf("launching HUD for %s (%d op(s)) on port %d", bestRoot, opCount, port)
 	wc.launchHUD(hudURL, sizePreset, deps)
+
+	wc.state.Lock()
+	hudGen := wc.state.HUDGeneration
+	wc.state.Unlock()
+	wc.state.armHUDConnectWatchdog(hudGen)
 }
 
 func disableChromiumProfileTranslate(profileDir string) {
@@ -1037,6 +1067,23 @@ func RunWatchWithDeps(deps Deps) error {
 		}
 	}()
 
+	go func() {
+		ticker := time.NewTicker(watchIdentityCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !isWatchIdentityValid(lockPath, lockFile, deps) {
+					coord.logf("Watcher lock or PID superseded; shutting down.")
+					stop()
+					return
+				}
+			}
+		}
+	}()
+
 	if clipText, clipErr := deps.readClipboard(); clipErr == nil {
 		projects := findOpenRetaProjects(deps)
 		hash := hashClipboardText(clipText)
@@ -1267,18 +1314,61 @@ func stopWatcherByPID(pid int, statePath string, deps Deps) (bool, int, error) {
 	return true, pid, nil
 }
 
+func isWatchIdentityValid(lockPath string, lockFile *os.File, deps Deps) bool {
+	if lockFile == nil {
+		return false
+	}
+	fileInfo, fileErr := lockFile.Stat()
+	pathInfo, pathErr := os.Stat(lockPath)
+	if fileErr != nil || pathErr != nil || !os.SameFile(fileInfo, pathInfo) {
+		return false
+	}
+	selfPID := os.Getpid()
+	if pid := readWatchPIDFile(deps); pid > 0 && pid != selfPID {
+		return false
+	}
+	if st, _, ok := readWatchState(deps); ok && st.PID > 0 && st.PID != selfPID {
+		return false
+	}
+	return true
+}
+
+func stopRemainingLockHolders(primaryPID int, statePath string, deps Deps) bool {
+	stoppedAny := false
+	for _, pid := range findOrphanWatchWorkerPIDs() {
+		if !isWatchLockHeld(deps) {
+			break
+		}
+		if pid <= 0 || pid == os.Getpid() || pid == primaryPID || !isWatchProcessAlive(pid) {
+			continue
+		}
+		if stopped, _, _ := stopWatcherByPID(pid, statePath, deps); stopped {
+			stoppedAny = true
+		}
+	}
+	return stoppedAny
+}
+
 func stopBackgroundWatchWithClient(deps Deps, client *http.Client) (isStopped bool, pid int, err error) {
 	st, statePath, ok := readWatchState(deps)
 	if !ok {
 		if isWatchLockHeld(deps) {
-			return stopWatcherByPID(resolveOrphanWatchPID(0, deps), statePath, deps)
+			stopped, orphanPID, stopErr := stopWatcherByPID(resolveOrphanWatchPID(0, deps), statePath, deps)
+			if stopErr == nil && isWatchLockHeld(deps) && stopRemainingLockHolders(orphanPID, statePath, deps) {
+				stopped = true
+			}
+			return stopped, orphanPID, stopErr
 		}
 		cleanupWatchFiles(statePath, deps)
 		return false, 0, nil
 	}
 	if !isWatchStateAlive(st, deps) {
 		if isWatchLockHeld(deps) || (st.PID > 0 && st.PID != os.Getpid() && isWatchProcessAlive(st.PID)) {
-			return stopWatcherByPID(resolveOrphanWatchPID(st.PID, deps), statePath, deps)
+			stopped, orphanPID, stopErr := stopWatcherByPID(resolveOrphanWatchPID(st.PID, deps), statePath, deps)
+			if stopErr == nil && isWatchLockHeld(deps) && stopRemainingLockHolders(orphanPID, statePath, deps) {
+				stopped = true
+			}
+			return stopped, orphanPID, stopErr
 		}
 		cleanupWatchFiles(statePath, deps)
 		return false, 0, nil

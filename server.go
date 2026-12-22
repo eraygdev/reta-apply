@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -9,25 +10,33 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	loopbackBindAddr    = loopbackHost + ":0"
-	serverReadTimeout   = 60 * time.Second
-	serverWriteTimeout  = 5 * time.Minute
-	readHeaderTimeout   = 5 * time.Second
-	maxRequestBodyBytes = 16 * 1024 * 1024
-	shutdownGraceDelay  = 200 * time.Millisecond
-	beaconCloseDelay    = 1500 * time.Millisecond
-	hudActiveGrace      = 2 * time.Second
-	hudAnalysisCacheTTL = 3 * time.Second
+	loopbackBindAddr         = loopbackHost + ":0"
+	serverReadTimeout        = 60 * time.Second
+	serverWriteTimeout       = 5 * time.Minute
+	readHeaderTimeout        = 5 * time.Second
+	maxRequestBodyBytes      = 16 * 1024 * 1024
+	shutdownGraceDelay       = 200 * time.Millisecond
+	beaconCloseDelay         = 1500 * time.Millisecond
+	hudActiveGrace           = 2 * time.Second
+	hudAnalysisCacheTTL      = 3 * time.Second
+	webInitialConnectTimeout = 45 * time.Second
+	hudConnectTimeout        = 20 * time.Second
+	fullUIConnectTimeout     = 20 * time.Second
+	streamDisconnectGrace    = 5 * time.Second
+	sseKeepaliveInterval     = 25 * time.Second
 )
 
 //go:embed web/index.html web/styles.css web/common.js web/app.js web/hud.html web/hud.css web/hud.js
@@ -65,6 +74,21 @@ type serverState struct {
 	ShutdownSig       chan struct{}
 	closeOnce         sync.Once
 	closeTimer        *time.Timer
+	hasWebConnected   bool
+	activeWebClients  map[string]time.Time
+	activeWebStreams  int
+	activeHUDStreams  int
+	lastWebActivityAt time.Time
+	lastHUDActivityAt time.Time
+	webWatchdogTimer  *time.Timer
+	hudWatchdogTimer  *time.Timer
+	fullUIWatchdogTmr *time.Timer
+	hudCloseTimer     *time.Timer
+	webCloseTimer     *time.Timer
+	serverGen         uint64
+	serverStopCh      chan struct{}
+	StreamGrace       time.Duration
+	ConnectTimeout    time.Duration
 }
 
 type hudProjectItem struct {
@@ -96,26 +120,255 @@ func (s *serverState) storeCachedHUDAnalysisLocked(root string, gen, rev uint64,
 	s.CachedHUDAt = time.Now()
 }
 
+func stopTimer(tmr **time.Timer) {
+	if *tmr != nil {
+		(*tmr).Stop()
+		*tmr = nil
+	}
+}
+
+func (s *serverState) streamGraceDuration() time.Duration {
+	if s.StreamGrace > 0 {
+		return s.StreamGrace
+	}
+	return streamDisconnectGrace
+}
+
+func (s *serverState) connectTimeoutDuration(fallback time.Duration) time.Duration {
+	if s.ConnectTimeout > 0 {
+		return s.ConnectTimeout
+	}
+	return fallback
+}
+
+func (s *serverState) stopTimersLocked() {
+	stopTimer(&s.closeTimer)
+	stopTimer(&s.webWatchdogTimer)
+	stopTimer(&s.hudWatchdogTimer)
+	stopTimer(&s.fullUIWatchdogTmr)
+	stopTimer(&s.hudCloseTimer)
+	stopTimer(&s.webCloseTimer)
+}
+
+func (s *serverState) markWebActivityLocked(clientID string) {
+	s.hasWebConnected = true
+	s.lastWebActivityAt = time.Now()
+	stopTimer(&s.closeTimer)
+	stopTimer(&s.webWatchdogTimer)
+	stopTimer(&s.fullUIWatchdogTmr)
+	stopTimer(&s.webCloseTimer)
+	if clientID != "" {
+		if s.activeWebClients == nil {
+			s.activeWebClients = make(map[string]time.Time)
+		}
+		s.activeWebClients[clientID] = s.lastWebActivityAt
+	}
+}
+
+func (s *serverState) markHUDActivityLocked() {
+	s.lastHUDActivityAt = time.Now()
+	stopTimer(&s.hudWatchdogTimer)
+	stopTimer(&s.hudCloseTimer)
+}
+
 func (s *serverState) cancelPendingClose() {
 	s.Lock()
 	defer s.Unlock()
-	if s.closeTimer != nil {
-		s.closeTimer.Stop()
-		s.closeTimer = nil
-	}
+	stopTimer(&s.closeTimer)
 }
 
 func (s *serverState) scheduleClose(delay time.Duration) {
 	s.Lock()
 	defer s.Unlock()
-	if s.closeTimer != nil {
-		s.closeTimer.Stop()
-	}
+	stopTimer(&s.closeTimer)
 	s.closeTimer = time.AfterFunc(delay, func() {
 		s.closeOnce.Do(func() {
 			close(s.ShutdownSig)
 		})
 	})
+}
+
+func (s *serverState) armWebInitialWatchdog() {
+	timeout := s.connectTimeoutDuration(webInitialConnectTimeout)
+	s.Lock()
+	stopTimer(&s.webWatchdogTimer)
+	s.webWatchdogTimer = time.AfterFunc(timeout, func() {
+		s.Lock()
+		shouldClose := !s.hasWebConnected && s.activeWebStreams == 0
+		s.Unlock()
+		if shouldClose {
+			warnf("Web UI client did not connect within %s; closing session.", timeout)
+			s.closeOnce.Do(func() {
+				close(s.ShutdownSig)
+			})
+		}
+	})
+	s.Unlock()
+}
+
+func (s *serverState) armHUDConnectWatchdog(gen uint64) {
+	timeout := s.connectTimeoutDuration(hudConnectTimeout)
+	s.Lock()
+	if !s.IsWatchMode || s.OnIdleClose == nil {
+		s.Unlock()
+		return
+	}
+	stopTimer(&s.hudWatchdogTimer)
+	s.hudWatchdogTimer = time.AfterFunc(timeout, func() {
+		s.Lock()
+		if !s.IsWatchMode || !s.HasActiveHUD || s.HUDGeneration != gen || s.activeHUDStreams > 0 ||
+			(!s.lastHUDActivityAt.IsZero() && time.Since(s.lastHUDActivityAt) < timeout) {
+			s.Unlock()
+			return
+		}
+		s.HasActiveHUD = false
+		s.DismissedHash = hashClipboardText(s.Markdown)
+		s.invalidateHUDCacheLocked()
+		shouldClose := !s.HasActiveFullUI
+		onIdle := s.OnIdleClose
+		s.Unlock()
+		if shouldClose && onIdle != nil {
+			onIdle(shutdownGraceDelay)
+		}
+	})
+	s.Unlock()
+}
+
+func (s *serverState) armFullUIConnectWatchdog(srvGen uint64) {
+	timeout := s.connectTimeoutDuration(fullUIConnectTimeout)
+	s.Lock()
+	if !s.IsWatchMode || s.OnIdleClose == nil {
+		s.Unlock()
+		return
+	}
+	stopTimer(&s.fullUIWatchdogTmr)
+	s.fullUIWatchdogTmr = time.AfterFunc(timeout, func() {
+		s.Lock()
+		if !s.IsWatchMode || !s.HasActiveFullUI || s.serverGen != srvGen || s.activeWebStreams > 0 ||
+			(!s.lastWebActivityAt.IsZero() && time.Since(s.lastWebActivityAt) < timeout) {
+			s.Unlock()
+			return
+		}
+		s.HasActiveFullUI = false
+		shouldClose := !s.HasActiveHUD
+		onIdle := s.OnIdleClose
+		s.Unlock()
+		if shouldClose && onIdle != nil {
+			onIdle(shutdownGraceDelay)
+		}
+	})
+	s.Unlock()
+}
+
+func (s *serverState) expireDisconnectedHUD(gen uint64) {
+	grace := s.streamGraceDuration()
+	s.Lock()
+	if !s.IsWatchMode || !s.HasActiveHUD || s.HUDGeneration != gen || s.activeHUDStreams > 0 {
+		s.Unlock()
+		return
+	}
+	if !s.lastHUDActivityAt.IsZero() {
+		if elapsed := time.Since(s.lastHUDActivityAt); elapsed < grace {
+			remaining := grace - elapsed
+			stopTimer(&s.hudCloseTimer)
+			s.hudCloseTimer = time.AfterFunc(remaining, func() {
+				s.expireDisconnectedHUD(gen)
+			})
+			s.Unlock()
+			return
+		}
+	}
+	s.HasActiveHUD = false
+	s.DismissedHash = hashClipboardText(s.Markdown)
+	s.invalidateHUDCacheLocked()
+	shouldClose := !s.HasActiveFullUI
+	onIdle := s.OnIdleClose
+	deps := s.Deps
+	s.Unlock()
+	if clearErr := ClearScopeHistoryWithDeps(ScopeHUD, deps); clearErr != nil {
+		warnf("%v", clearErr)
+	}
+	if shouldClose && onIdle != nil {
+		onIdle(shutdownGraceDelay)
+	}
+}
+
+func (s *serverState) expireDisconnectedWeb(srvGen uint64) {
+	grace := s.streamGraceDuration()
+	s.Lock()
+	if !s.IsWatchMode || !s.HasActiveFullUI || s.serverGen != srvGen || s.activeWebStreams > 0 {
+		s.Unlock()
+		return
+	}
+	if !s.lastWebActivityAt.IsZero() {
+		if elapsed := time.Since(s.lastWebActivityAt); elapsed < grace {
+			remaining := grace - elapsed
+			stopTimer(&s.webCloseTimer)
+			s.webCloseTimer = time.AfterFunc(remaining, func() {
+				s.expireDisconnectedWeb(srvGen)
+			})
+			s.Unlock()
+			return
+		}
+	}
+	s.HasActiveFullUI = false
+	shouldClose := !s.HasActiveHUD
+	onIdle := s.OnIdleClose
+	s.Unlock()
+	if shouldClose && onIdle != nil {
+		onIdle(shutdownGraceDelay)
+	}
+}
+
+func (s *serverState) onStreamDisconnect(scope string, streamGen uint64, clientID string) {
+	grace := s.streamGraceDuration()
+	s.Lock()
+	defer s.Unlock()
+
+	if scope == ScopeHUD {
+		if s.activeHUDStreams > 0 {
+			s.activeHUDStreams--
+		}
+		if s.IsWatchMode && s.activeHUDStreams == 0 && s.HasActiveHUD && streamGen == s.HUDGeneration {
+			stopTimer(&s.hudCloseTimer)
+			s.hudCloseTimer = time.AfterFunc(grace, func() {
+				s.expireDisconnectedHUD(streamGen)
+			})
+		}
+		return
+	}
+
+	if s.activeWebStreams > 0 {
+		s.activeWebStreams--
+	}
+	if clientID != "" && s.activeWebClients != nil {
+		delete(s.activeWebClients, clientID)
+	}
+	if s.activeWebStreams > 0 {
+		return
+	}
+	if s.IsWatchMode {
+		if s.HasActiveFullUI {
+			srvGen := s.serverGen
+			stopTimer(&s.webCloseTimer)
+			s.webCloseTimer = time.AfterFunc(grace, func() {
+				s.expireDisconnectedWeb(srvGen)
+			})
+		}
+		return
+	}
+	if s.closeTimer == nil {
+		s.closeTimer = time.AfterFunc(grace, func() {
+			s.Lock()
+			stillEmpty := s.activeWebStreams == 0
+			s.Unlock()
+			if stillEmpty {
+				s.closeOnce.Do(func() {
+					close(s.ShutdownSig)
+				})
+			}
+		})
+	}
 }
 
 func openBrowser(rawURL string) {
@@ -153,15 +406,19 @@ func StartInteractiveUIWithDeps(root, initialMarkdown string, deps Deps) error {
 	if err != nil {
 		return fmt.Errorf("binding local server: %w", err)
 	}
+	defer func() {
+		_ = listener.Close()
+	}()
 
 	port := listener.Addr().(*net.TCPAddr).Port
 	state := &serverState{
-		Root:        root,
-		Port:        port,
-		Token:       token,
-		Markdown:    initialMarkdown,
-		Deps:        deps,
-		ShutdownSig: make(chan struct{}),
+		Root:             root,
+		Port:             port,
+		Token:            token,
+		Markdown:         initialMarkdown,
+		Deps:             deps,
+		ShutdownSig:      make(chan struct{}),
+		activeWebClients: make(map[string]time.Time),
 	}
 
 	srv := &http.Server{
@@ -174,14 +431,31 @@ func StartInteractiveUIWithDeps(root, initialMarkdown string, deps Deps) error {
 	go func() {
 		if serveErr := srv.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
 			infof("Web server stopped: %v", serveErr)
+			state.closeOnce.Do(func() {
+				close(state.ShutdownSig)
+			})
 		}
 	}()
+
+	state.armWebInitialWatchdog()
 
 	appURL := buildLocalURL(port, "/", token)
 	infof("Web UI running at: %s", appURL)
 	openBrowser(appURL)
 
-	<-state.ShutdownSig
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	select {
+	case <-state.ShutdownSig:
+	case <-sigCtx.Done():
+		state.closeOnce.Do(func() {
+			close(state.ShutdownSig)
+		})
+	}
+	state.Lock()
+	state.stopTimersLocked()
+	state.Unlock()
 	_ = srv.Close()
 	return nil
 }
@@ -196,6 +470,7 @@ func newServerMux(state *serverState) *http.ServeMux {
 	mux.HandleFunc("/hud.css", handleStaticAsset("web/hud.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("/hud.js", handleStaticAsset("web/hud.js", "application/javascript; charset=utf-8"))
 	mux.HandleFunc("/api/ping", state.handleAPIPing)
+	mux.HandleFunc("/api/events", state.handleAPIEvents)
 	mux.HandleFunc("/api/analyze", state.handleAPIAnalyze)
 	mux.HandleFunc("/api/clipboard", state.handleAPIClipboard)
 	mux.HandleFunc("/api/apply", state.handleAPIApply)
@@ -303,10 +578,23 @@ func (s *serverState) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, "") {
 		return
 	}
-	s.cancelPendingClose()
 	s.Lock()
+	s.markWebActivityLocked("")
 	if s.IsWatchMode {
 		s.HasActiveFullUI = true
+	} else if s.activeWebStreams == 0 {
+		timeout := s.connectTimeoutDuration(hudConnectTimeout)
+		stopTimer(&s.webWatchdogTimer)
+		s.webWatchdogTimer = time.AfterFunc(timeout, func() {
+			s.Lock()
+			shouldClose := s.activeWebStreams == 0 && time.Since(s.lastWebActivityAt) >= timeout
+			s.Unlock()
+			if shouldClose {
+				s.closeOnce.Do(func() {
+					close(s.ShutdownSig)
+				})
+			}
+		})
 	}
 	onActivity := s.OnActivity
 	s.Unlock()
@@ -360,8 +648,12 @@ func (s *serverState) handleAPIAnalyze(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, "") {
 		return
 	}
-	s.cancelPendingClose()
 	s.Lock()
+	if resolveRequestScope(r.URL.Query().Get("scope")) == ScopeWeb {
+		s.markWebActivityLocked(strings.TrimSpace(r.URL.Query().Get("client_id")))
+	} else {
+		stopTimer(&s.closeTimer)
+	}
 	onActivity := s.OnActivity
 	s.Unlock()
 	if onActivity != nil {
@@ -576,12 +868,22 @@ func (s *serverState) handleAPIClose(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "closed"})
 	delay := shutdownGraceDelay
-	if r.URL.Query().Get("beacon") == "1" {
+	isBeacon := r.URL.Query().Get("beacon") == "1"
+	if isBeacon {
 		delay = beaconCloseDelay
 	}
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	if s.IsWatchMode {
 		s.Lock()
-		s.HasActiveFullUI = false
+		if clientID != "" && s.activeWebClients != nil {
+			delete(s.activeWebClients, clientID)
+		}
+		hasOtherWeb := isBeacon && (s.activeWebStreams > 1 || len(s.activeWebClients) > 0)
+		if !hasOtherWeb {
+			s.HasActiveFullUI = false
+			stopTimer(&s.fullUIWatchdogTmr)
+			stopTimer(&s.webCloseTimer)
+		}
 		shouldClose := !s.HasActiveHUD && !s.HasActiveFullUI
 		onIdle := s.OnIdleClose
 		s.Unlock()
@@ -589,6 +891,17 @@ func (s *serverState) handleAPIClose(w http.ResponseWriter, r *http.Request) {
 			onIdle(delay)
 		}
 		return
+	}
+	if isBeacon {
+		s.Lock()
+		if clientID != "" && s.activeWebClients != nil {
+			delete(s.activeWebClients, clientID)
+		}
+		hasOtherWeb := s.activeWebStreams > 1 || len(s.activeWebClients) > 0
+		s.Unlock()
+		if hasOtherWeb {
+			return
+		}
 	}
 	s.scheduleClose(delay)
 }
@@ -604,6 +917,7 @@ func (s *serverState) handleHUD(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Lock()
 	s.HasActiveHUD = true
+	s.markHUDActivityLocked()
 	onActivity := s.OnActivity
 	s.Unlock()
 	if onActivity != nil {
@@ -617,7 +931,106 @@ func (s *serverState) handleAPIPing(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeRequest(w, r, "") {
 		return
 	}
+	if resolveRequestScope(r.URL.Query().Get("scope")) == ScopeWeb {
+		s.Lock()
+		s.markWebActivityLocked(strings.TrimSpace(r.URL.Query().Get("client_id")))
+		s.Unlock()
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverState) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeRequest(w, r, http.MethodGet) {
+		return
+	}
+	scope := resolveRequestScope(r.URL.Query().Get("scope"))
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	genStr := strings.TrimSpace(r.URL.Query().Get("gen"))
+
+	var streamGen uint64
+	if genStr != "" {
+		parsedGen, parseErr := strconv.ParseUint(genStr, 10, 64)
+		if parseErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid generation")
+			return
+		}
+		streamGen = parsedGen
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetReadDeadline(time.Time{})
+
+	s.Lock()
+	if scope == ScopeHUD {
+		if streamGen == 0 {
+			streamGen = s.HUDGeneration
+		}
+		if s.IsWatchMode && streamGen != 0 && streamGen != s.HUDGeneration {
+			s.Unlock()
+			_, _ = fmt.Fprint(w, "event: shutdown\ndata: superseded\n\n")
+			_ = rc.Flush()
+			return
+		}
+		s.activeHUDStreams++
+		s.markHUDActivityLocked()
+	} else {
+		s.activeWebStreams++
+		s.markWebActivityLocked(clientID)
+		if s.IsWatchMode {
+			s.HasActiveFullUI = true
+		}
+	}
+	stopCh := s.serverStopCh
+	onActivity := s.OnActivity
+	s.Unlock()
+
+	if onActivity != nil {
+		onActivity()
+	}
+	defer s.onStreamDisconnect(scope, streamGen, clientID)
+
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
+	if err := rc.Flush(); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(sseKeepaliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.ShutdownSig:
+			_, _ = fmt.Fprint(w, "event: shutdown\ndata: closed\n\n")
+			_ = rc.Flush()
+			return
+		case <-stopCh:
+			_, _ = fmt.Fprint(w, "event: shutdown\ndata: closed\n\n")
+			_ = rc.Flush()
+			return
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
+			s.Lock()
+			if scope == ScopeHUD {
+				s.markHUDActivityLocked()
+			} else {
+				s.markWebActivityLocked(clientID)
+			}
+			s.Unlock()
+		}
+	}
 }
 
 func buildHUDProjectItems(openProjects []string) []hudProjectItem {
@@ -647,6 +1060,9 @@ func (s *serverState) handleAPIHUDState(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.Lock()
+	if s.HasActiveHUD {
+		s.markHUDActivityLocked()
+	}
 	root := s.Root
 	openProjects := append([]string(nil), s.OpenProjects...)
 	rawOps := append([]ParsedOp(nil), s.RawOps...)
@@ -755,11 +1171,15 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 	s.Lock()
 	wasActiveFullUI := s.HasActiveFullUI
 	s.HasActiveFullUI = true
+	if !wasActiveFullUI {
+		s.lastWebActivityAt = time.Time{}
+	}
 	s.WebRoot = s.Root
 	s.WebMarkdown = s.Markdown
 	s.WebRawOps = append([]ParsedOp(nil), s.RawOps...)
 	port := s.Port
 	token := s.Token
+	srvGen := s.serverGen
 	deps := s.Deps
 	onActivity := s.OnActivity
 	s.Unlock()
@@ -773,6 +1193,7 @@ func (s *serverState) handleAPIHUDOpenFull(w http.ResponseWriter, r *http.Reques
 	}
 	fullURL := buildLocalURL(port, "/", token)
 	s.openBrowserURL(fullURL)
+	s.armFullUIConnectWatchdog(srvGen)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -800,6 +1221,8 @@ func (s *serverState) handleAPIHUDDismiss(w http.ResponseWriter, r *http.Request
 	if reqHash == "" || reqHash == curHash {
 		s.DismissedHash = curHash
 		s.HasActiveHUD = false
+		stopTimer(&s.hudWatchdogTimer)
+		stopTimer(&s.hudCloseTimer)
 		s.invalidateHUDCacheLocked()
 		didDismiss = true
 	}

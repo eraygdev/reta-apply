@@ -54,6 +54,10 @@ const (
 	initialChangeCount   = -1
 )
 
+func findOrphanWatchWorkerPIDs() []int {
+	return nil
+}
+
 func findOrphanWatchWorkerPID() int {
 	return 0
 }

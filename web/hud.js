@@ -18,6 +18,7 @@ var hudGeneration = 0;
 var hudTimerGen = 0;
 var hudStateEpoch = 0;
 var hudPollTimer = null;
+var hudEventSource = null;
 var hudBusy = false;
 var hudForceModal = window.RetaApplyCommon.createForceModalController({
   modalId: "hudForceModal",
@@ -187,6 +188,34 @@ function renderHUD() {
   redoBtn.disabled = hudBusy || !hudAnalysis.has_redo;
 }
 
+function closeHUDEventStream() {
+  if (hudEventSource) {
+    hudEventSource.close();
+    hudEventSource = null;
+  }
+}
+
+function connectHUDEventStream(gen) {
+  if (
+    !token ||
+    typeof EventSource === "undefined" ||
+    isDismissed ||
+    isSuperseded
+  ) {
+    return;
+  }
+  closeHUDEventStream();
+  var url =
+    "/api/events?scope=hud&gen=" +
+    encodeURIComponent(String(gen || 0)) +
+    "&token=" +
+    encodeURIComponent(token);
+  hudEventSource = new EventSource(url);
+  hudEventSource.addEventListener("shutdown", function () {
+    closeHUDEventStream();
+  });
+}
+
 function clearHUDPollTimer() {
   if (hudPollTimer) {
     clearInterval(hudPollTimer);
@@ -211,6 +240,7 @@ function renderClosedOverlay(title, subtitle) {
 function supersededCloseHUD() {
   isSuperseded = true;
   isDismissed = true;
+  closeHUDEventStream();
   cancelAutoDismiss();
   clearHUDPollTimer();
   window.close();
@@ -230,6 +260,7 @@ function loadHUDState(isInitial) {
       if (isInitial) {
         hudGeneration = data.generation || 0;
         hudTimerGen = data.timer_gen || 0;
+        connectHUDEventStream(hudGeneration);
       } else {
         if (
           hudGeneration > 0 &&
@@ -409,11 +440,13 @@ function openFullUI() {
 
 function dismissHUD() {
   if (isDismissed) {
+    closeHUDEventStream();
     clearHUDPollTimer();
     window.close();
     return;
   }
   isDismissed = true;
+  closeHUDEventStream();
   cancelAutoDismiss();
   clearHUDPollTimer();
   var params = [];
@@ -518,6 +551,7 @@ document.addEventListener("keydown", function (e) {
 });
 
 window.addEventListener("pagehide", function () {
+  closeHUDEventStream();
   clearHUDPollTimer();
   if (isDismissed || isSuperseded || !token || !navigator.sendBeacon) {
     return;

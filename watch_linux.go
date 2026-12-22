@@ -16,13 +16,14 @@ import (
 	"time"
 )
 
-func findOrphanWatchWorkerPID() int {
+func findOrphanWatchWorkerPIDs() []int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return 0
+		return nil
 	}
 	selfPID := os.Getpid()
 	selfUID := uint32(os.Getuid())
+	var pids []int
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -42,9 +43,17 @@ func findOrphanWatchWorkerPID() int {
 		}
 		for _, arg := range bytes.Split(cmdBytes, []byte{0}) {
 			if string(arg) == FlagWatchWorker {
-				return pid
+				pids = append(pids, pid)
+				break
 			}
 		}
+	}
+	return pids
+}
+
+func findOrphanWatchWorkerPID() int {
+	if pids := findOrphanWatchWorkerPIDs(); len(pids) > 0 {
+		return pids[0]
 	}
 	return 0
 }

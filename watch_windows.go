@@ -48,6 +48,10 @@ func isWatchProcessAlive(pid int) bool {
 	return isWindowsPIDAlive(pid)
 }
 
+func findOrphanWatchWorkerPIDs() []int {
+	return nil
+}
+
 func findOrphanWatchWorkerPID() int {
 	return 0
 }

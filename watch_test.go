@@ -584,3 +584,46 @@ func TestOrphanWatchStopAndRecoveryWithoutStateFile(t *testing.T) {
 	}
 	assertFileNotExists(t, pidPath)
 }
+
+func TestIsWatchIdentityValidDetectsUnlinkedLockAndPIDTakeover(t *testing.T) {
+	setupTestEnv(t)
+	deps := Deps{}
+
+	lockPath, err := deps.watchLockFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFile, acquired, err := tryAcquireFileLock(lockPath)
+	if err != nil || !acquired {
+		t.Fatalf("tryAcquireFileLock = (%v, %v, %v)", lockFile, acquired, err)
+	}
+	defer releaseFileLock(lockFile)
+
+	pidPath, err := deps.watchPIDFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !isWatchIdentityValid(lockPath, lockFile, deps) {
+		t.Fatal("expected isWatchIdentityValid == true for matching lock and PID")
+	}
+
+	if err := writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid()+1)+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if isWatchIdentityValid(lockPath, lockFile, deps) {
+		t.Fatal("expected isWatchIdentityValid == false when PID file belongs to another PID")
+	}
+
+	if err := writePrivateFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if isWatchIdentityValid(lockPath, lockFile, deps) {
+		t.Fatal("expected isWatchIdentityValid == false when lock file is removed")
+	}
+}
